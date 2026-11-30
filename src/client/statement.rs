@@ -1,0 +1,120 @@
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use asyncband::mpsc;
+
+use crate::driver::{ConnectionState, ControlMessage, DriverHandle};
+use crate::error::{RequestError, SubmitError};
+use crate::params::ParameterTypes;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PrepareError {
+    /// The prepare request could not be submitted to the driver.
+    #[error(transparent)]
+    Submission(#[from] SubmitError),
+    /// The prepare request failed.
+    #[error(transparent)]
+    Request(#[from] RequestError),
+    /// PostgreSQL prepared the SQL with different parameter types than declared.
+    #[error(
+        "prepared statement parameter OIDs differ from the declaration (expected {expected:?}, received {actual:?})"
+    )]
+    ParameterTypeMismatch {
+        expected: &'static [u32],
+        actual: Vec<u32>,
+    },
+}
+
+/// A statement name and the connection lease it belongs to.
+///
+/// The client assigns the name before sending `Parse`.
+/// When PostgreSQL replies with `ParseComplete`, the driver moves this value into a [`ParsedStatement`].
+pub(crate) struct NamedStatement {
+    control_tx: mpsc::UnboundedSender<ControlMessage>,
+    connection_identity: Arc<ConnectionState>,
+    lease_generation: u64,
+    name: String,
+}
+
+impl NamedStatement {
+    pub(super) fn new(handle: &DriverHandle, lease_generation: u64) -> Self {
+        let name = format!("fast_postgres_{}", handle.next_id());
+        Self {
+            control_tx: handle.control_tx.clone(),
+            connection_identity: Arc::clone(&handle.connection_state),
+            lease_generation,
+            name,
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// A named statement that PostgreSQL has acknowledged with `ParseComplete`.
+pub(crate) struct ParsedStatement(NamedStatement);
+
+impl ParsedStatement {
+    pub(crate) fn new(named: NamedStatement) -> Self {
+        Self(named)
+    }
+}
+
+impl Drop for ParsedStatement {
+    fn drop(&mut self) {
+        let named = &mut self.0;
+        let _ = named.control_tx.send(ControlMessage::CloseStatement {
+            lease_generation: named.lease_generation,
+            name: std::mem::take(&mut named.name),
+        });
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct StatementHandle(Arc<ParsedStatement>);
+
+impl StatementHandle {
+    pub(crate) fn new(statement: ParsedStatement) -> Self {
+        Self(Arc::new(statement))
+    }
+
+    pub(super) fn name(&self) -> &str {
+        let ParsedStatement(named) = self.0.as_ref();
+        named.name()
+    }
+
+    pub(super) fn belongs_to(&self, handle: &DriverHandle, lease_generation: u64) -> bool {
+        let ParsedStatement(named) = self.0.as_ref();
+        named.lease_generation == lease_generation
+            && Arc::ptr_eq(&named.connection_identity, &handle.connection_state)
+    }
+}
+
+/// A shared prepared statement with its parameter types.
+///
+/// Only valid for the lease that prepared it.
+pub struct Statement<P: ParameterTypes> {
+    pub(super) handle: StatementHandle,
+    types: PhantomData<fn() -> P>,
+}
+
+impl<P: ParameterTypes> Statement<P> {
+    pub(super) fn new(handle: StatementHandle) -> Self {
+        Self {
+            handle,
+            types: PhantomData,
+        }
+    }
+
+    /// Returns the PostgreSQL parameter OIDs in SQL placeholder order.
+    pub fn parameter_oids(&self) -> &'static [u32] {
+        P::OIDS
+    }
+}
+
+impl<P: ParameterTypes> Clone for Statement<P> {
+    fn clone(&self) -> Self {
+        Self::new(self.handle.clone())
+    }
+}

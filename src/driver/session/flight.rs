@@ -1,0 +1,243 @@
+use std::time::Instant;
+
+use asyncband::mpsc;
+use futures_channel::oneshot;
+use postgres_protocol::message::backend::{
+    BIND_COMPLETE_TAG, CLOSE_COMPLETE_TAG, PARSE_COMPLETE_TAG,
+};
+
+use crate::client::{PrepareError, StatementHandle, TransactionError};
+use crate::driver::{LeaseReturnCallback, RowStreamEvent, TransactionFinishRequest};
+use crate::error::{DatabaseError, DispatchFailure, ProtocolError, RequestError, SessionEnd};
+use crate::wire::{BackendMessage, ColumnMeta, CommandTag};
+
+use super::prepare::{PrepareMessage, PrepareResponse};
+
+pub(super) enum TransactionFinishAction {
+    Requested(TransactionFinishRequest),
+    CleanupRollback,
+}
+
+/// The SQL command sent to finish a transaction scope.
+#[derive(Clone, Copy)]
+pub(super) enum FinishCommand {
+    Commit,
+    Rollback,
+    ReleaseSavepoint,
+    RollbackAndReleaseSavepoint,
+}
+
+pub(super) enum InFlight {
+    Query {
+        /// A handle that keeps the named statement alive until the query finishes.
+        _named_statement: Option<StatementHandle>,
+        row_events_tx: Option<mpsc::BoundedSender<RowStreamEvent>>,
+        completion_tx: oneshot::Sender<Result<Option<u64>, RequestError>>,
+        /// Deadline for draining the response after the caller stops waiting. On timeout, the driver closes the connection.
+        abandon_deadline: Option<Instant>,
+    },
+    Prepare {
+        response: PrepareResponse,
+        completion_tx: oneshot::Sender<Result<StatementHandle, PrepareError>>,
+    },
+    Begin {
+        id: u64,
+        completion_tx: oneshot::Sender<Result<(), RequestError>>,
+    },
+    FinishTransactionScope {
+        action: TransactionFinishAction,
+        scope_index: usize,
+        command: FinishCommand,
+    },
+    /// Closes a named prepared statement after its last handle is dropped.
+    Close,
+    /// Runs `DISCARD ALL` before the pool lends the connection to another caller.
+    Reset { on_return: LeaseReturnCallback },
+}
+
+impl InFlight {
+    pub(super) fn active_row_sender(&self) -> Option<&mpsc::BoundedSender<RowStreamEvent>> {
+        let Self::Query {
+            row_events_tx: Some(row_events_tx),
+            completion_tx,
+            ..
+        } = self
+        else {
+            return None;
+        };
+
+        // The caller may drop the row stream before the driver receives the query's first response.
+        if completion_tx.is_canceled() || row_events_tx.is_disconnected() {
+            None
+        } else {
+            Some(row_events_tx)
+        }
+    }
+
+    pub(super) fn operation(&self) -> &'static str {
+        match self {
+            Self::Query { .. } => "executing a query",
+            Self::Prepare { .. } => "preparing a statement",
+            Self::Begin { .. } => "opening a transaction scope",
+            Self::FinishTransactionScope { .. } => "finishing a transaction scope",
+            Self::Close => "closing a prepared statement",
+            Self::Reset { .. } => "resetting the connection for lease return",
+        }
+    }
+
+    pub(super) fn unexpected_message(&self, actual: &str) -> SessionEnd {
+        if let Self::Prepare { response, .. } = self {
+            return response.unexpected_message(actual);
+        }
+
+        let operation = self.operation();
+        SessionEnd::protocol(ProtocolError::new(format!(
+            "received unexpected {actual} while {operation}"
+        )))
+    }
+}
+
+/// Tracks a command in flight.
+pub(super) struct Flight {
+    pub(super) kind: InFlight,
+    pub(super) error: Option<DatabaseError>,
+    pub(super) tag: Option<CommandTag>,
+    pub(super) empty_query: bool,
+    pub(super) rolled_back_and_released: bool,
+    pub(super) sent: bool,
+}
+
+impl Flight {
+    pub(super) fn new(kind: InFlight) -> Self {
+        Self {
+            kind,
+            error: None,
+            tag: None,
+            empty_query: false,
+            rolled_back_and_released: false,
+            sent: false,
+        }
+    }
+
+    pub(super) fn blocks_pipelining(&self) -> bool {
+        matches!(
+            self.kind,
+            InFlight::Begin { .. }
+                | InFlight::FinishTransactionScope { .. }
+                | InFlight::Reset { .. }
+        )
+    }
+
+    pub(super) fn query_abandon_deadline(&self) -> Option<Instant> {
+        match &self.kind {
+            InFlight::Query {
+                abandon_deadline, ..
+            } => *abandon_deadline,
+            _ => None,
+        }
+    }
+
+    pub(super) fn handle_message(
+        &mut self,
+        message: BackendMessage,
+    ) -> Result<Option<Box<[ColumnMeta]>>, SessionEnd> {
+        match message {
+            BackendMessage::Description(columns)
+                if let InFlight::Prepare { response, .. } = &mut self.kind =>
+            {
+                let message = if columns.is_some() {
+                    PrepareMessage::RowDescription
+                } else {
+                    PrepareMessage::NoData
+                };
+                response.handle(message)?;
+            }
+            BackendMessage::Description(columns) if matches!(self.kind, InFlight::Query { .. }) => {
+                return Ok(columns);
+            }
+            BackendMessage::Complete(command_tag)
+                if matches!(
+                    self.kind,
+                    InFlight::Query { .. }
+                        | InFlight::Begin { .. }
+                        | InFlight::FinishTransactionScope { .. }
+                        | InFlight::Reset { .. }
+                ) =>
+            {
+                self.rolled_back_and_released =
+                    self.tag == Some(CommandTag::Rollback) && command_tag == CommandTag::Release;
+                self.tag = Some(command_tag);
+            }
+            BackendMessage::EmptyQuery if matches!(self.kind, InFlight::Query { .. }) => {
+                self.empty_query = true;
+            }
+            BackendMessage::Error { error, .. } => {
+                self.error.get_or_insert(error);
+            }
+            BackendMessage::Other(PARSE_COMPLETE_TAG)
+                if let InFlight::Prepare { response, .. } = &mut self.kind =>
+            {
+                response.handle(PrepareMessage::ParseComplete)?;
+            }
+            BackendMessage::Other(PARSE_COMPLETE_TAG | BIND_COMPLETE_TAG)
+                if matches!(self.kind, InFlight::Query { .. }) => {}
+            BackendMessage::Other(CLOSE_COMPLETE_TAG) if matches!(self.kind, InFlight::Close) => {}
+            message => {
+                let actual = message.name();
+                return Err(self.kind.unexpected_message(&actual));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn send_error(self, error: RequestError) {
+        // Matching only the sender leaves the statement guard alive through the send.
+        match self.kind {
+            InFlight::Query { completion_tx, .. } => {
+                let _ = completion_tx.send(Err(error));
+            }
+            InFlight::Prepare { completion_tx, .. } => {
+                let _ = completion_tx.send(Err(PrepareError::Request(error)));
+            }
+            InFlight::Begin { completion_tx, .. } => {
+                let _ = completion_tx.send(Err(error));
+            }
+            InFlight::FinishTransactionScope {
+                action: TransactionFinishAction::Requested(request),
+                ..
+            } => request.send_error(error),
+            InFlight::FinishTransactionScope {
+                action: TransactionFinishAction::CleanupRollback,
+                ..
+            }
+            | InFlight::Close
+            | InFlight::Reset { .. } => {}
+        }
+    }
+
+    pub(super) fn on_session_end(mut self, cause: &SessionEnd) {
+        if let Some(result) = match self.tag {
+            Some(CommandTag::Commit) => Some(Ok(())),
+            Some(CommandTag::Rollback) => Some(Err(TransactionError::RolledBack)),
+            _ => None,
+        } && let InFlight::FinishTransactionScope {
+            action:
+                TransactionFinishAction::Requested(TransactionFinishRequest::Commit(completion_tx)),
+            command: FinishCommand::Commit,
+            ..
+        } = self.kind
+        {
+            let _ = completion_tx.send(result);
+            return;
+        }
+
+        let error = if let Some(error) = self.error.take() {
+            error.into()
+        } else if self.sent {
+            RequestError::outcome_unknown(cause.clone())
+        } else {
+            DispatchFailure::SessionEnded(cause.clone()).into()
+        };
+        self.send_error(error);
+    }
+}

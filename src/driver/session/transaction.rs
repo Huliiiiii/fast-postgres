@@ -1,0 +1,409 @@
+use std::fmt::{self, Write};
+use std::time::Instant;
+
+use bytes::{BufMut, Bytes, BytesMut};
+
+use crate::client::TransactionError;
+use crate::driver::TransactionFinishRequest;
+use crate::error::{DispatchFailure, ProtocolError, SessionEnd};
+use crate::wire::{CommandTag, HEADER_LEN, TransactionStatus};
+
+use super::Session;
+use super::flight::{FinishCommand, Flight, InFlight, TransactionFinishAction};
+
+const BEGIN_MESSAGE: &[u8] = b"Q\0\0\0\x0aBEGIN\0";
+const COMMIT_MESSAGE: &[u8] = b"Q\0\0\0\x0bCOMMIT\0";
+const ROLLBACK_MESSAGE: &[u8] = b"Q\0\0\0\x0dROLLBACK\0";
+
+fn savepoint_message(sql: fmt::Arguments<'_>) -> Bytes {
+    const MAX_ID_LEN: usize = u64::MAX.ilog10() as usize + 1;
+    const MAX_SQL_LEN: usize =
+        "ROLLBACK TO SAVEPOINT fp_; RELEASE SAVEPOINT fp_".len() + 2 * MAX_ID_LEN;
+
+    let mut buffer = BytesMut::with_capacity(HEADER_LEN + MAX_SQL_LEN + 1);
+    buffer.put_u8(b'Q');
+    buffer.put_i32(0);
+    buffer
+        .write_fmt(sql)
+        .expect("formatting a savepoint command into bytes");
+    buffer.put_u8(0);
+    let len = i32::try_from(buffer.len() - 1).expect("savepoint command length fits in i32");
+    buffer[1..HEADER_LEN].copy_from_slice(&len.to_be_bytes());
+    buffer.freeze()
+}
+
+/// An open driver-managed transaction or savepoint.
+struct TransactionScope {
+    id: u64,
+    abandoned: bool,
+}
+
+/// Tracks open driver-managed scopes and the latest transaction status reported by PostgreSQL.
+pub(super) struct TransactionState {
+    /// Stack of open transaction scopes.
+    scopes: Vec<TransactionScope>,
+    status: TransactionStatus,
+}
+
+impl TransactionState {
+    pub(super) fn new() -> Self {
+        Self {
+            scopes: Vec::new(),
+            status: TransactionStatus::Idle,
+        }
+    }
+
+    pub(super) fn status(&self) -> TransactionStatus {
+        self.status
+    }
+
+    pub(super) fn set_status(&mut self, status: TransactionStatus) {
+        self.status = status;
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.scopes.is_empty()
+    }
+
+    pub(super) fn current_scope_id(&self) -> u64 {
+        // Bare client and lease requests use scope zero outside a transaction.
+        self.scopes.last().map_or(0, |scope| scope.id)
+    }
+
+    pub(super) fn current_scope_index(&self) -> Option<usize> {
+        self.scopes.len().checked_sub(1)
+    }
+
+    pub(super) fn begin_message(&self, id: u64) -> Result<Bytes, DispatchFailure> {
+        if self.scopes.is_empty() {
+            if self.status != TransactionStatus::Idle {
+                return Err(DispatchFailure::UnmanagedTransactionOpen);
+            }
+            Ok(Bytes::from_static(BEGIN_MESSAGE))
+        } else {
+            Ok(savepoint_message(format_args!("SAVEPOINT fp_{id}")))
+        }
+    }
+
+    pub(super) fn requires_rollback(&self, index: usize) -> bool {
+        index != 0 && self.status == TransactionStatus::Failed
+    }
+
+    pub(super) fn finish_message(&self, index: usize, command: FinishCommand) -> Bytes {
+        match command {
+            FinishCommand::Commit => Bytes::from_static(COMMIT_MESSAGE),
+            FinishCommand::Rollback => Bytes::from_static(ROLLBACK_MESSAGE),
+            FinishCommand::ReleaseSavepoint => {
+                let id = self.scopes[index].id;
+                savepoint_message(format_args!("RELEASE SAVEPOINT fp_{id}"))
+            }
+            FinishCommand::RollbackAndReleaseSavepoint => {
+                let id = self.scopes[index].id;
+                savepoint_message(format_args!(
+                    "ROLLBACK TO SAVEPOINT fp_{id}; RELEASE SAVEPOINT fp_{id}"
+                ))
+            }
+        }
+    }
+
+    pub(super) fn first_abandoned(&self) -> Option<usize> {
+        self.scopes.iter().position(|scope| scope.abandoned)
+    }
+
+    /// Marks the matching open scope as abandoned so the driver can schedule its rollback.
+    /// Returns whether the scope was found.
+    pub(super) fn abandon_scope(&mut self, id: u64) -> bool {
+        let Some(scope) = self.scopes.iter_mut().find(|scope| scope.id == id) else {
+            return false;
+        };
+        scope.abandoned = true;
+        true
+    }
+
+    fn abandon_scope_at(&mut self, index: usize) {
+        self.scopes[index].abandoned = true;
+    }
+
+    /// Adds the opened transaction or savepoint to the stack.
+    fn complete_begin(&mut self, id: u64, abandoned: bool) {
+        self.scopes.push(TransactionScope { id, abandoned });
+    }
+
+    /// Removes the finished scope and its descendants.
+    fn complete_finish_at(&mut self, index: usize) {
+        assert!(
+            index < self.scopes.len(),
+            "the finished scope must still be open"
+        );
+        self.scopes.truncate(index);
+    }
+
+    fn clear(&mut self) {
+        self.scopes.clear();
+    }
+}
+
+impl Session {
+    fn clear_cleanup_deadline_if_done(&mut self) {
+        if self.lease.is_leased() && self.transaction.first_abandoned().is_none() {
+            self.cleanup_deadline = None;
+        }
+    }
+
+    fn validate_failed_begin_status(&self, status: TransactionStatus) -> Result<(), ProtocolError> {
+        if self.transaction.is_empty() {
+            if status == TransactionStatus::Idle {
+                Ok(())
+            } else {
+                let status = status.description();
+                Err(ProtocolError::new(format!(
+                    "ReadyForQuery reported the connection was {status} after \
+                     BEGIN failed. Expected it to be idle"
+                )))
+            }
+        } else if matches!(
+            status,
+            TransactionStatus::InTransaction | TransactionStatus::Failed
+        ) {
+            Ok(())
+        } else {
+            let status = status.description();
+            Err(ProtocolError::new(format!(
+                "ReadyForQuery reported the connection was {status} after \
+                 SAVEPOINT failed. Expected it to be in an active or failed transaction"
+            )))
+        }
+    }
+
+    fn validate_begin_completion(
+        &self,
+        flight: &Flight,
+        status: TransactionStatus,
+    ) -> Result<(), ProtocolError> {
+        if flight.error.is_some() {
+            return self.validate_failed_begin_status(status);
+        }
+
+        let expected_tag = if self.transaction.is_empty() {
+            CommandTag::Begin
+        } else {
+            CommandTag::Savepoint
+        };
+        if status == TransactionStatus::InTransaction && flight.tag.as_ref() == Some(&expected_tag)
+        {
+            Ok(())
+        } else {
+            let command = expected_tag.diagnostic_label();
+            let status = status.description();
+            let actual = flight
+                .tag
+                .as_ref()
+                .map_or("missing", CommandTag::diagnostic_label);
+            Err(ProtocolError::new(format!(
+                "{command} requires a matching CommandComplete and a ReadyForQuery in \
+                 an active transaction. CommandComplete was {actual} and ReadyForQuery \
+                 reported the connection was {status}"
+            )))
+        }
+    }
+
+    fn unexpected_finish_response(
+        flight: &Flight,
+        status: TransactionStatus,
+        command: &str,
+        expected: &str,
+    ) -> ProtocolError {
+        let actual = if flight.rolled_back_and_released {
+            "ROLLBACK followed by RELEASE"
+        } else {
+            flight
+                .tag
+                .as_ref()
+                .map_or("missing", CommandTag::diagnostic_label)
+        };
+        let status = status.description();
+        ProtocolError::new(format!(
+            "{command} requires {expected}. Command completion was {actual} and \
+             ReadyForQuery reported the connection was {status}"
+        ))
+    }
+
+    fn validate_finish_completion(
+        flight: &Flight,
+        status: TransactionStatus,
+        command: FinishCommand,
+    ) -> Result<(), ProtocolError> {
+        if flight.error.is_some() {
+            return Ok(());
+        }
+
+        match command {
+            FinishCommand::Commit => {
+                if status == TransactionStatus::Idle
+                    && matches!(flight.tag, Some(CommandTag::Commit | CommandTag::Rollback))
+                {
+                    Ok(())
+                } else {
+                    Err(Self::unexpected_finish_response(
+                        flight,
+                        status,
+                        "COMMIT",
+                        "CommandComplete for COMMIT or ROLLBACK and an idle ReadyForQuery",
+                    ))
+                }
+            }
+            FinishCommand::Rollback => {
+                if status == TransactionStatus::Idle && flight.tag == Some(CommandTag::Rollback) {
+                    Ok(())
+                } else {
+                    Err(Self::unexpected_finish_response(
+                        flight,
+                        status,
+                        "ROLLBACK",
+                        "CommandComplete for ROLLBACK and an idle ReadyForQuery",
+                    ))
+                }
+            }
+            FinishCommand::ReleaseSavepoint => {
+                if status == TransactionStatus::InTransaction
+                    && flight.tag == Some(CommandTag::Release)
+                {
+                    Ok(())
+                } else {
+                    Err(Self::unexpected_finish_response(
+                        flight,
+                        status,
+                        "RELEASE SAVEPOINT",
+                        "CommandComplete for RELEASE and a ReadyForQuery in an active transaction",
+                    ))
+                }
+            }
+            FinishCommand::RollbackAndReleaseSavepoint => {
+                if status == TransactionStatus::InTransaction && flight.rolled_back_and_released {
+                    Ok(())
+                } else {
+                    Err(Self::unexpected_finish_response(
+                        flight,
+                        status,
+                        "ROLLBACK TO SAVEPOINT followed by RELEASE SAVEPOINT",
+                        "CommandComplete for ROLLBACK followed by RELEASE and a ReadyForQuery in an active transaction",
+                    ))
+                }
+            }
+        }
+    }
+
+    fn validate_transaction_completion(
+        &self,
+        flight: &Flight,
+        status: TransactionStatus,
+    ) -> Result<(), ProtocolError> {
+        match &flight.kind {
+            InFlight::Begin { .. } => self.validate_begin_completion(flight, status),
+            InFlight::FinishTransactionScope { command, .. } => {
+                Self::validate_finish_completion(flight, status, *command)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn complete_transaction(
+        &mut self,
+        flight: Flight,
+        status: TransactionStatus,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<(), SessionEnd> {
+        if let Err(protocol_error) = self.validate_transaction_completion(&flight, status) {
+            let error = SessionEnd::protocol(protocol_error);
+            flight.on_session_end(&error);
+            return Err(error);
+        }
+
+        match flight.kind {
+            InFlight::Begin { id, completion_tx } => {
+                let result = if let Some(error) = flight.error {
+                    self.clear_cleanup_deadline_if_done();
+                    Err(error.into())
+                } else {
+                    let abandoned = completion_tx.is_canceled();
+                    self.transaction.complete_begin(id, abandoned);
+                    if abandoned {
+                        self.start_cleanup_deadline(now);
+                    }
+                    // Dropping the guard after this point queues AbortScope even if delivery races.
+                    Ok(())
+                };
+                let _ = completion_tx.send(result);
+            }
+            InFlight::FinishTransactionScope {
+                action,
+                scope_index,
+                command,
+            } => {
+                if let Some(error) = flight.error {
+                    if matches!(command, FinishCommand::ReleaseSavepoint) {
+                        self.transaction.abandon_scope_at(scope_index);
+                        self.start_cleanup_deadline(now);
+                    } else if matches!(command, FinishCommand::Commit)
+                        && status == TransactionStatus::Idle
+                    {
+                        self.transaction.clear();
+                        self.clear_cleanup_deadline_if_done();
+                    } else {
+                        if let TransactionFinishAction::Requested(request) = action {
+                            request.send_error(error.clone().into());
+                        }
+                        return Err(SessionEnd::cleanup(error));
+                    }
+                    if let TransactionFinishAction::Requested(request) = action {
+                        request.send_error(error.into());
+                    }
+                    return Ok(());
+                }
+
+                self.transaction.complete_finish_at(scope_index);
+                self.clear_cleanup_deadline_if_done();
+                match action {
+                    TransactionFinishAction::Requested(TransactionFinishRequest::Commit(
+                        completion_tx,
+                    )) => {
+                        let result = if matches!(command, FinishCommand::Commit)
+                            && flight.tag == Some(CommandTag::Rollback)
+                        {
+                            Err(TransactionError::RolledBack)
+                        } else {
+                            Ok(())
+                        };
+                        let _ = completion_tx.send(result);
+                    }
+                    TransactionFinishAction::Requested(TransactionFinishRequest::Rollback(
+                        completion_tx,
+                    )) => {
+                        let _ = completion_tx.send(Ok(()));
+                    }
+                    TransactionFinishAction::CleanupRollback => {}
+                }
+            }
+            _ => unreachable!("only begin and finish complete a transaction transition"),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire;
+
+    #[test]
+    fn committing_a_savepoint_encodes_a_release_for_its_scope() {
+        let mut transaction = TransactionState::new();
+        transaction.complete_begin(41, false);
+        transaction.complete_begin(42, false);
+
+        assert_eq!(
+            transaction.finish_message(1, FinishCommand::ReleaseSavepoint),
+            wire::simple("RELEASE SAVEPOINT fp_42").unwrap()
+        );
+    }
+}
