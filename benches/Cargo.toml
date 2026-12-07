@@ -1,0 +1,38 @@
+[package]
+name = "fast-postgres-benchmarks"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+diesel-async = ["dep:diesel", "dep:diesel-async", "dep:jiff-diesel"]
+diesel-sync = ["dep:diesel", "diesel/postgres", "dep:jiff-diesel", "dep:postgres", "dep:pq-sys", "zero-postgres/sync"]
+
+[[bench]]
+name = "postgres"
+path = "src/postgres.rs"
+harness = false
+
+[dependencies]
+diesel = { version = "2.4.0", default-features = false, features = ["postgres_backend"], optional = true }
+diesel-async = { version = "0.10.0", default-features = false, features = ["postgres"], optional = true }
+jiff-diesel = { version = "1.0.1", default-features = false, features = ["postgres"], optional = true }
+# 0.19.15 requires a newer tokio-postgres than the asynchronous baseline.
+postgres = { version = "=0.19.14", optional = true }
+pq-sys = { version = "0.7.10", optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+fast-postgres = { path = "..", features = ["jiff"] }
+futures-util = "0.3.34"
+jiff = { version = "1.1.0", default-features = false }
+jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] }
+mimalloc = "0.1.52"
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1.54.1", features = ["net", "rt-multi-thread", "sync", "time"] }
+tokio-postgres = "0.7.18"
+tokio-util = { version = "0.7.20", features = ["compat"] }
+xitca-postgres = { version = "0.4.0", default-features = false }
+zero-postgres = { version = "0.11.0", default-features = false, features = ["tokio", "with-jiff"] }
