@@ -780,9 +780,9 @@ pub(crate) fn query(
     };
     let execute_bytes = HEADER_LEN + 1 + size_of::<i32>(); // Portal name terminator and row limit.
     let sync_bytes = HEADER_LEN;
-    let trailing_bytes = BIND_RESULT_FORMAT_BYTES + describe_bytes + execute_bytes + sync_bytes;
+    let bind_overhead = MAX_PARSE_BIND_MESSAGE_BYTES - value_budget;
+    buffer.reserve(bind_overhead + describe_bytes + execute_bytes + sync_bytes);
 
-    let mut scratch = BytesMut::new();
     let mut parameter = 0;
     frontend::bind(
         "",
@@ -794,16 +794,14 @@ pub(crate) fn query(
         params,
         |value, buffer| {
             parameter += 1;
-            scratch.clear();
-            match value.encode(&mut scratch)? {
-                postgres_types::IsNull::Yes => Ok(IsNull::Yes),
+            let start = buffer.len();
+            match value.encode(buffer)? {
+                postgres_types::IsNull::Yes => {
+                    buffer.truncate(start);
+                    Ok(IsNull::Yes)
+                }
                 postgres_types::IsNull::No => {
-                    value_budget = remaining_bind_bytes(value_budget, scratch.len())?;
-                    // frontend::bind has already written the current parameter's length field.
-                    let remaining_parameters = params.len() - parameter;
-                    let remaining_length_bytes = remaining_parameters * BIND_VALUE_LENGTH_BYTES;
-                    buffer.reserve(scratch.len() + remaining_length_bytes + trailing_bytes);
-                    buffer.extend_from_slice(&scratch);
+                    value_budget = remaining_bind_bytes(value_budget, buffer.len() - start)?;
                     Ok(IsNull::No)
                 }
             }

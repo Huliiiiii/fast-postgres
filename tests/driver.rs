@@ -563,7 +563,11 @@ fn execute_binds_parameter_formats_and_values_in_placeholder_order() {
             buffer: &mut BytesMut,
         ) -> Result<IsNull, Box<dyn std::error::Error + Send + Sync>> {
             buffer.extend_from_slice(value.as_bytes());
-            Ok(IsNull::No)
+            if *value == "discarded" {
+                Ok(IsNull::Yes)
+            } else {
+                Ok(IsNull::No)
+            }
         }
     }
 
@@ -572,9 +576,9 @@ fn execute_binds_parameter_formats_and_values_in_placeholder_order() {
         let client = async {
             let client = connect(address, &driver_tx).await.unwrap();
             client
-                .execute::<(Nullable<TextInput>, Int4, Nullable<TextInput>)>(
-                    "SELECT $1, $2, $3",
-                    (None, 42, Some("abc")),
+                .execute::<(Nullable<TextInput>, TextInput, Int4, Nullable<TextInput>)>(
+                    "SELECT $1, $2, $3, $4",
+                    (None, "discarded", 42, Some("abc")),
                 )
                 .await
                 .unwrap();
@@ -582,19 +586,33 @@ fn execute_binds_parameter_formats_and_values_in_placeholder_order() {
         let server = async {
             let mut peer = Peer::accept(&listener).await;
             let parse = peer.read(b'P').await;
-            let mut oids = parse.strip_prefix(b"\0SELECT $1, $2, $3\0").unwrap();
-            assert_eq!(oids.get_u16(), 3);
+            let mut oids = parse.strip_prefix(b"\0SELECT $1, $2, $3, $4\0").unwrap();
+            assert_eq!(oids.get_u16(), 4);
             assert_eq!(
-                [oids.get_u32(), oids.get_u32(), oids.get_u32()],
-                [25, 23, 25]
+                [
+                    oids.get_u32(),
+                    oids.get_u32(),
+                    oids.get_u32(),
+                    oids.get_u32()
+                ],
+                [25, 25, 23, 25]
             );
             assert!(oids.is_empty());
 
             let bind = peer.read(b'B').await;
             let mut bind = bind.strip_prefix(b"\0\0").unwrap();
-            assert_eq!(bind.get_u16(), 3);
-            assert_eq!([bind.get_i16(), bind.get_i16(), bind.get_i16()], [0, 1, 0]);
-            assert_eq!(bind.get_u16(), 3);
+            assert_eq!(bind.get_u16(), 4);
+            assert_eq!(
+                [
+                    bind.get_i16(),
+                    bind.get_i16(),
+                    bind.get_i16(),
+                    bind.get_i16()
+                ],
+                [0, 0, 1, 0]
+            );
+            assert_eq!(bind.get_u16(), 4);
+            assert_eq!(bind.get_i32(), -1);
             assert_eq!(bind.get_i32(), -1);
             assert_eq!(bind.get_i32(), 4);
             assert_eq!(bind.get_i32(), 42);
