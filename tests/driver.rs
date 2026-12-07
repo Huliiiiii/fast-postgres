@@ -1519,6 +1519,37 @@ fn prepare_preserves_the_cause_of_a_malformed_parameter_description() {
 }
 
 #[test]
+fn prepare_rejects_a_row_description_with_an_invalid_column_format() {
+    run_with_drivers(async |driver_tx| {
+        let (address, listener) = listener();
+        let client = async {
+            let client = connect(address, &driver_tx).await.unwrap();
+            let Err(PrepareError::Request(RequestError::OutcomeUnknown(end))) =
+                client.prepare::<()>("SELECT 1").await
+            else {
+                panic!("expected an unknown prepare outcome from a malformed RowDescription");
+            };
+            assert!(
+                end.source()
+                    .is_some_and(|source| source.is::<ProtocolError>())
+            );
+        };
+
+        let server = async {
+            let mut peer = Peer::accept(&listener).await;
+            peer.prepare(b"SELECT 1\0\0\0").await;
+            peer.send(b'1', b"").await;
+            peer.send(b't', b"\0\0").await;
+            peer.describe_value(Type::INT4, 4, 2).await;
+            assert_eq!(peer.0.read(&mut [0]).await.unwrap(), 0);
+        };
+
+        futures_util::join!(client, server);
+    })
+    .expect("prepare did not report the malformed RowDescription");
+}
+
+#[test]
 fn row_stream_delivers_complete_rows_as_a_fragmented_response_arrives() {
     const QUERY: &str = "SELECT 12 / value AS value FROM items";
 

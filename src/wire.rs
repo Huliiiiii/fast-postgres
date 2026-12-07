@@ -488,7 +488,14 @@ pub(crate) fn validate_parameter_status(mut data: &[u8]) -> Result<(), BackendDe
     Ok(())
 }
 
-fn parse_row_description(mut data: &[u8]) -> Result<Box<[ColumnMeta]>, ProtocolError> {
+pub(crate) fn validate_row_description(data: &[u8]) -> Result<(), ProtocolError> {
+    parse_row_description(data, None)
+}
+
+fn parse_row_description(
+    mut data: &[u8],
+    mut columns: Option<&mut Vec<ColumnMeta>>,
+) -> Result<(), ProtocolError> {
     const TABLE_OID_AND_COLUMN_NUMBER: usize = size_of::<u32>() + size_of::<i16>();
     const TYPE_SIZE_AND_MODIFIER: usize = size_of::<i16>() + size_of::<i32>();
     const FIXED_COLUMN_BYTES: usize =
@@ -504,7 +511,9 @@ fn parse_row_description(mut data: &[u8]) -> Result<Box<[ColumnMeta]>, ProtocolE
         return Err(ProtocolError::new("truncated RowDescription"));
     }
 
-    let mut columns = Vec::with_capacity(count.into());
+    if let Some(columns) = &mut columns {
+        columns.reserve_exact(count.into());
+    }
     for _ in 0..count {
         let name = read_cstr(&mut data).ok_or(ProtocolError::new(
             "unterminated RowDescription column name",
@@ -522,18 +531,20 @@ fn parse_row_description(mut data: &[u8]) -> Result<Box<[ColumnMeta]>, ProtocolE
         if !matches!(format, 0 | 1) {
             return Err(ProtocolError::new("invalid RowDescription format"));
         }
-        columns.push(ColumnMeta {
-            name: name.to_owned(),
-            type_oid,
-            format,
-        });
+        if let Some(columns) = &mut columns {
+            columns.push(ColumnMeta {
+                name: name.to_owned(),
+                type_oid,
+                format,
+            });
+        }
     }
 
     if !data.is_empty() {
         return Err(ProtocolError::new("trailing data in RowDescription"));
     }
 
-    Ok(columns.into_boxed_slice())
+    Ok(())
 }
 
 pub(crate) fn parse_error(mut data: &[u8]) -> Result<(DatabaseError, bool), ProtocolError> {
@@ -641,7 +652,11 @@ impl BackendMessage {
                 let (error, fatal) = parse_error(body)?;
                 Self::Error { error, fatal }
             }
-            b'T' => Self::Description(Some(parse_row_description(body)?)),
+            b'T' => {
+                let mut columns = Vec::new();
+                parse_row_description(body, Some(&mut columns))?;
+                Self::Description(Some(columns.into_boxed_slice()))
+            }
             b'S' => {
                 validate_parameter_status(body)?;
                 Self::Other(tag)

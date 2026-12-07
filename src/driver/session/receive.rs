@@ -123,6 +123,12 @@ impl BackendReceiver {
         Ok(message)
     }
 
+    pub(super) fn validate_row_description(&mut self, length: usize) -> Result<(), ProtocolError> {
+        wire::validate_row_description(&self.buffer[HEADER_LEN..length])?;
+        self.buffer.advance(length);
+        Ok(())
+    }
+
     /// Consumes a ParameterDescription frame and returns the server's OIDs only if they differ from `expected`.
     pub(super) fn check_parameter_oids(
         &mut self,

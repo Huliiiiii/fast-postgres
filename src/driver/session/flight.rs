@@ -142,15 +142,10 @@ impl Flight {
         message: BackendMessage,
     ) -> Result<Option<Box<[ColumnMeta]>>, SessionEnd> {
         match message {
-            BackendMessage::Description(columns)
+            BackendMessage::Description(None)
                 if let InFlight::Prepare { response, .. } = &mut self.kind =>
             {
-                let message = if columns.is_some() {
-                    PrepareMessage::RowDescription
-                } else {
-                    PrepareMessage::NoData
-                };
-                response.handle(message)?;
+                response.handle(PrepareMessage::NoData)?;
             }
             BackendMessage::Description(columns) if matches!(self.kind, InFlight::Query { .. }) => {
                 return Ok(columns);

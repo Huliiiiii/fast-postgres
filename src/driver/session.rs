@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use asyncband::mpsc;
 use postgres_protocol::message::backend::{
     DATA_ROW_TAG, NOTICE_RESPONSE_TAG, NOTIFICATION_RESPONSE_TAG, PARAMETER_DESCRIPTION_TAG,
-    PARAMETER_STATUS_TAG, READY_FOR_QUERY_TAG,
+    PARAMETER_STATUS_TAG, READY_FOR_QUERY_TAG, ROW_DESCRIPTION_TAG,
 };
 
 use super::{ControlMessage, Request, RequestCommand, RowStreamEvent, TransactionFinishRequest};
@@ -634,6 +634,15 @@ impl Session {
 
             if tag == PARAMETER_DESCRIPTION_TAG {
                 self.handle_parameter_description(length)?;
+            } else if tag == ROW_DESCRIPTION_TAG
+                && let Some(flight) = self.flights.front_mut()
+                && let operation = flight.sent.then(|| flight.kind.operation())
+                && let InFlight::Prepare { response, .. } = &mut flight.kind
+            {
+                self.backend_receiver
+                    .validate_row_description(length)
+                    .map_err(|source| SessionEnd::decode_message(operation, source))?;
+                response.handle(PrepareMessage::RowDescription)?;
             } else {
                 let message = self.decode_backend_message(tag, length)?;
                 self.handle_backend_message(message, &now)?;
