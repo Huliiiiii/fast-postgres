@@ -6,6 +6,8 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::AsyncFnOnce;
 use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
 use std::thread;
 use std::time::Duration;
 
@@ -1698,6 +1700,189 @@ fn query_decoding_reports_the_reason_a_column_could_not_be_decoded() {
         futures_util::join!(client, server);
     })
     .expect("each query must report its column decoding error");
+}
+
+#[test]
+fn typed_queries_wait_for_completion_before_reporting_column_mismatches() {
+    const SELECT: &str = "SELECT (1 / value)::text FROM items";
+
+    struct NotifyRowReader(UnboundedSender<()>);
+
+    impl Wake for NotifyRowReader {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let cases = [
+        (Type::VARCHAR, 1, Ok(DecodeErrorKind::TypeMismatch)),
+        (Type::TEXT, 0, Ok(DecodeErrorKind::UnsupportedFormat)),
+        (Type::VARCHAR, 1, Err("22012")),
+    ];
+
+    run_with_drivers(async |driver_tx| {
+        let (address, listener) = listener();
+        let (advance_server_tx, mut advance_server_rx) = mpsc::unbounded();
+        let client = async {
+            let client = connect(address, &driver_tx).await.unwrap();
+            for &(_, _, expected) in &cases {
+                let mut rows = client
+                    .query::<()>(SELECT, ())
+                    .decode_as::<(Text,)>()
+                    .await
+                    .unwrap();
+                // Use a dedicated waker to observe delivery of RowDescription before the server can complete the command.
+                let (reader_woken_tx, mut reader_woken_rx) = mpsc::unbounded();
+                let waker = Waker::from(Arc::new(NotifyRowReader(reader_woken_tx)));
+                assert!(
+                    pin!(rows.next())
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                advance_server_tx.send(()).unwrap();
+                reader_woken_rx.recv().await.unwrap();
+                let next = futures_util::poll!(rows.next());
+                assert!(
+                    next.is_pending(),
+                    "query returned {next:?} before completion"
+                );
+                advance_server_tx.send(()).unwrap();
+
+                let error = rows.next().await.unwrap().unwrap_err();
+                match expected {
+                    Ok(kind) => assert!(matches!(
+                        error,
+                        QueryError::Decode(error)
+                            if error.kind() == kind && error.column_index() == Some(0)
+                    )),
+                    Err(code) => {
+                        let source = error
+                            .source()
+                            .and_then(|source| source.downcast_ref::<RequestError>());
+                        assert!(matches!(
+                            source,
+                            Some(RequestError::Database(error)) if error.code() == code
+                        ));
+                        assert!(matches!(
+                            error,
+                            QueryError::RequestWithColumnError {
+                                request: RequestError::Database(_),
+                                columns,
+                            } if columns.kind() == DecodeErrorKind::TypeMismatch
+                                && columns.column_index() == Some(0)
+                        ));
+                    }
+                }
+            }
+        };
+        let server = async {
+            let mut peer = Peer::accept(&listener).await;
+            for (ty, format, expected) in &cases {
+                peer.extended(SELECT.as_bytes()).await;
+                advance_server_rx.recv().await.unwrap();
+                peer.send(b'1', b"").await;
+                peer.send(b'2', b"").await;
+                peer.describe_value(ty.clone(), -1, *format).await;
+                advance_server_rx.recv().await.unwrap();
+                if expected.is_ok() {
+                    peer.command(b"SELECT 0\0", b"I").await;
+                } else {
+                    peer.send(b'E', b"SERROR\0C22012\0Mdivision by zero\0\0")
+                        .await;
+                    peer.send(b'Z', b"I").await;
+                }
+            }
+        };
+        futures_util::join!(client, server);
+    })
+    .expect(
+        "the typed query should report the command outcome after receiving incompatible columns",
+    );
+}
+
+#[test]
+fn typed_queries_report_missing_columns_when_the_server_sends_no_data() {
+    const UPDATE: &str = "UPDATE items SET value = 1";
+    const INVALID: &str = "SELECT FROM";
+
+    run_with_drivers(async |driver_tx| {
+        let (address, listener) = listener();
+        let client = async {
+            let client = connect(address, &driver_tx).await.unwrap();
+            let rows = client
+                .query::<()>(UPDATE, ())
+                .decode_as::<(Int4,)>()
+                .await
+                .unwrap();
+            assert_eq!(rows.discard().await.unwrap(), Some(1));
+
+            let mut rows = client
+                .query::<()>(UPDATE, ())
+                .decode_as::<(Int4,)>()
+                .await
+                .unwrap();
+            let error = rows.next().await.unwrap().unwrap_err();
+            assert!(matches!(
+                error,
+                QueryError::Decode(error) if error.kind() == DecodeErrorKind::ColumnCountMismatch
+            ));
+            assert_eq!(rows.rows_affected(), None);
+            assert_eq!(rows.discard().await.unwrap(), Some(1));
+
+            let mut rows = client
+                .query::<()>(UPDATE, ())
+                .decode_as::<()>()
+                .await
+                .unwrap();
+            assert!(rows.next().await.is_none());
+            assert_eq!(rows.rows_affected(), Some(1));
+
+            let mut rows = client
+                .query::<()>(UPDATE, ())
+                .decode_as::<(Int4,)>()
+                .await
+                .unwrap();
+            let error = rows.next().await.unwrap().unwrap_err();
+            assert!(matches!(
+                error,
+                QueryError::RequestWithColumnError {
+                    request: RequestError::Database(error),
+                    columns,
+                } if error.code() == "22012" && columns.kind() == DecodeErrorKind::ColumnCountMismatch
+            ));
+
+            let mut rows = client
+                .query::<()>(INVALID, ())
+                .decode_as::<(Int4,)>()
+                .await
+                .unwrap();
+            let error = rows.next().await.unwrap().unwrap_err();
+            assert!(matches!(
+                error,
+                QueryError::Request(RequestError::Database(error)) if error.code() == "42601"
+            ));
+        };
+        let server = async {
+            let mut peer = Peer::accept(&listener).await;
+            for _ in 0..3 {
+                peer.extended(UPDATE.as_bytes()).await;
+                peer.update(b"UPDATE 1\0").await;
+            }
+            peer.extended(UPDATE.as_bytes()).await;
+            peer.send(b'1', b"").await;
+            peer.send(b'2', b"").await;
+            peer.send(b'n', b"").await;
+            peer.send(b'E', b"SERROR\0C22012\0Mdivision by zero\0\0")
+                .await;
+            peer.send(b'Z', b"I").await;
+
+            peer.extended(INVALID.as_bytes()).await;
+            peer.send(b'E', b"SERROR\0C42601\0Msyntax error\0\0").await;
+            peer.send(b'Z', b"I").await;
+        };
+        futures_util::join!(client, server);
+    })
+    .expect("missing columns should be reported only after the server describes the result");
 }
 
 #[test]

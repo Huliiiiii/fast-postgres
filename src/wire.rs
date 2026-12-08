@@ -46,9 +46,11 @@ impl ColumnMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecodeErrorKind {
+    /// The result has fewer columns than the declared tuple requires.
+    ColumnCountMismatch,
     /// The requested column index is out of range.
     ColumnNotFound,
-    /// The requested Rust type does not accept the column's PostgreSQL type.
+    /// The column's PostgreSQL type differs from the declared or accepted type.
     TypeMismatch,
     /// The column is not in binary format.
     UnsupportedFormat,
@@ -66,6 +68,8 @@ enum ColumnDecodeError {
     ColumnNotFound,
     #[error("{0}")]
     TypeMismatch(#[source] WrongType),
+    #[error("expected PostgreSQL type OID {expected}, received {actual}")]
+    TypeOidMismatch { expected: u32, actual: u32 },
     #[error("value is not in binary format")]
     UnsupportedFormat,
     #[error("unknown PostgreSQL type OID {0}")]
@@ -76,6 +80,10 @@ enum ColumnDecodeError {
 
 #[derive(Debug)]
 enum DecodeFailure {
+    ColumnCountMismatch {
+        expected: usize,
+        actual: usize,
+    },
     Column {
         index: usize,
         error: ColumnDecodeError,
@@ -90,6 +98,12 @@ pub struct DecodeError(DecodeFailure);
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
+            DecodeFailure::ColumnCountMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "expected at least {expected} PostgreSQL result columns, received {actual}"
+                )
+            }
             DecodeFailure::Column { index, .. } => {
                 write!(f, "failed to decode PostgreSQL column {index}")
             }
@@ -101,6 +115,7 @@ impl std::fmt::Display for DecodeError {
 impl Error for DecodeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(match &self.0 {
+            DecodeFailure::ColumnCountMismatch { .. } => return None,
             DecodeFailure::Column { error, .. } => error.source().unwrap_or(error),
             DecodeFailure::Custom(error) => error.as_ref(),
         })
@@ -111,9 +126,12 @@ impl DecodeError {
     /// Returns the reason decoding failed.
     pub fn kind(&self) -> DecodeErrorKind {
         match &self.0 {
+            DecodeFailure::ColumnCountMismatch { .. } => DecodeErrorKind::ColumnCountMismatch,
             DecodeFailure::Column { error, .. } => match error {
                 ColumnDecodeError::ColumnNotFound => DecodeErrorKind::ColumnNotFound,
-                ColumnDecodeError::TypeMismatch(_) => DecodeErrorKind::TypeMismatch,
+                ColumnDecodeError::TypeMismatch(_) | ColumnDecodeError::TypeOidMismatch { .. } => {
+                    DecodeErrorKind::TypeMismatch
+                }
                 ColumnDecodeError::UnsupportedFormat => DecodeErrorKind::UnsupportedFormat,
                 ColumnDecodeError::UnknownType(_) => DecodeErrorKind::UnknownType,
                 ColumnDecodeError::ValueDecode(_) => DecodeErrorKind::ValueDecode,
@@ -126,7 +144,7 @@ impl DecodeError {
     pub fn column_index(&self) -> Option<usize> {
         match self.0 {
             DecodeFailure::Column { index, .. } => Some(index),
-            DecodeFailure::Custom(_) => None,
+            DecodeFailure::ColumnCountMismatch { .. } | DecodeFailure::Custom(_) => None,
         }
     }
 
@@ -138,6 +156,44 @@ impl DecodeError {
     fn at_column(index: usize, error: ColumnDecodeError) -> Self {
         Self(DecodeFailure::Column { index, error })
     }
+}
+
+pub(crate) fn check_compatibility(
+    columns: &[ColumnMeta],
+    expected_oids: &[u32],
+) -> Result<(), DecodeError> {
+    if columns.len() < expected_oids.len() {
+        return Err(DecodeError(DecodeFailure::ColumnCountMismatch {
+            expected: expected_oids.len(),
+            actual: columns.len(),
+        }));
+    }
+
+    for (index, (column, &expected)) in columns.iter().zip(expected_oids).enumerate() {
+        if column.format != BINARY_RESULT_FORMAT {
+            return Err(DecodeError::at_column(
+                index,
+                ColumnDecodeError::UnsupportedFormat,
+            ));
+        }
+        let actual = column.type_oid;
+        if actual != expected {
+            return Err(DecodeError::at_column(
+                index,
+                ColumnDecodeError::TypeOidMismatch { expected, actual },
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_value<'row, T: FromSql<'row>>(
+    index: usize,
+    ty: &Type,
+    raw: Option<&'row [u8]>,
+) -> Result<T, DecodeError> {
+    T::from_sql_nullable(ty, raw)
+        .map_err(|error| DecodeError::at_column(index, ColumnDecodeError::ValueDecode(error)))
 }
 
 /// A borrowed query result row
@@ -217,6 +273,12 @@ impl<'row> Row<'row> {
         Ok(range.as_ref().map(|range| &self.data[range.clone()]))
     }
 
+    pub(crate) fn raw_value(&self, index: usize) -> Option<&'row [u8]> {
+        self.values[index]
+            .as_ref()
+            .map(|range| &self.data[range.clone()])
+    }
+
     /// Decodes the value at the zero-based column index as `T`.
     pub fn try_get<T: FromSql<'row>>(&self, index: usize) -> Result<T, DecodeError> {
         let raw = self.try_get_raw(index)?;
@@ -240,8 +302,7 @@ impl<'row> Row<'row> {
             ));
         }
 
-        T::from_sql_nullable(&ty, raw)
-            .map_err(|error| DecodeError::at_column(index, ColumnDecodeError::ValueDecode(error)))
+        decode_value(index, &ty, raw)
     }
 }
 

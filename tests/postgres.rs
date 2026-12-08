@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use fast_postgres::error::{DispatchFailure, ExecuteError, RequestError, SubmitError};
-use fast_postgres::params::{Bytea, Int4, Int4Array, Nullable, ParameterType};
+use fast_postgres::params::{Bytea, Int4, Int4Array, Nullable, ParameterType, Text};
 use fast_postgres::postgres_types::{Format, IsNull};
 use fast_postgres::{
-    Config, Endpoint, Pool, PrepareError, QueryError, StartupConfig, Tls, TransactionError,
+    Config, DecodeErrorKind, Endpoint, Pool, PrepareError, QueryError, StartupConfig, Tls,
+    TransactionError,
 };
 use futures_util::TryStreamExt;
 use smol::future::or;
@@ -91,28 +92,36 @@ fn queries_and_prepared_statements_return_typed_values() -> Result<(), Box<dyn s
         let client = config.connect_smol().await?;
         let rows = client
             .query::<(DecimalInt4, Nullable<Int4>, Int4Array)>(
-                "SELECT $1::int4, $2::int4, $3::int4[]",
+                "SELECT $1::int4, $2::int4, $3::int4[], true, NULL::text",
                 ("123", None, &[1, 2, 3]),
             )
-            .decode(|row| {
-                Ok((
-                    row.try_get::<i32>(0)?,
-                    row.try_get::<Option<i32>>(1)?,
-                    row.try_get::<Vec<i32>>(2)?,
-                ))
-            })
+            .decode_as::<(Int4, Nullable<Int4>, Int4Array)>()
             .await?
             .try_collect::<Vec<_>>()
             .await?;
         assert_eq!(rows, [(123, None, vec![1, 2, 3])]);
-        let statement = client.prepare::<(Int4,)>("SELECT $1::int4 + 1").await?;
+        let rows = {
+            let statement = client
+                .prepare::<(Int4, Text)>("SELECT $1 + n, CASE WHEN n = 1 THEN $2 END, true FROM generate_series(1, 2) n ORDER BY n")
+                .await?;
+            let text = String::from("value");
+            client
+                .query_prepared(&statement, (41, &text))
+                .decode_as::<(Int4, Nullable<Text>)>()
+                .await?
+        };
+        assert_eq!(
+            rows.try_collect::<Vec<_>>().await?,
+            [(42, Some(String::from("value"))), (43, None)]
+        );
+
         let rows = client
-            .query_prepared(&statement, (41_i32,))
-            .decode(|row| row.try_get::<i32>(0))
+            .query::<()>("SELECT n, NULL::text FROM generate_series(1, 2) n", ())
+            .decode_as::<()>()
             .await?
             .try_collect::<Vec<_>>()
             .await?;
-        assert_eq!(rows, [42]);
+        assert_eq!(rows, [(), ()]);
         Ok(())
     })
 }
@@ -162,10 +171,21 @@ fn a_prepared_fetch_uses_the_recreated_cursors_columns() -> Result<(), Box<dyn s
 
         let mut rows = tx
             .query_prepared(&statement, ())
-            .decode::<(), _>(|_| panic!("an exhausted cursor must not decode a row"))
+            .decode_as::<(Int4, Int4)>()
             .await?;
         assert!(rows.try_next().await?.is_none());
+        assert_eq!(rows.rows_affected(), Some(0));
         drop(rows);
+
+        let mut rows = tx
+            .query_prepared(&statement, ())
+            .decode_as::<(Int4, Int4, Int4)>()
+            .await?;
+        assert!(matches!(
+            rows.try_next().await,
+            Err(QueryError::Decode(error)) if error.kind() == DecodeErrorKind::ColumnCountMismatch
+        ));
+        assert_eq!(rows.discard().await?, Some(0));
         tx.commit().await?;
         Ok(())
     })
@@ -277,11 +297,11 @@ fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_queryin
     let socket = TcpStream::connect(("127.0.0.1", port))?;
     let mut client = startup_config().connect_blocking_on(socket)?;
     client.execute::<()>("BEGIN", ())?;
-    let statement = client.prepare::<()>("SELECT 42::int4")?;
+    let statement = client.prepare::<()>("SELECT 42::int4, NULL::text")?;
     let rows = client
         .query_prepared(&statement, ())
-        .decode(|row| row.try_get::<i32>(0))?;
-    assert_eq!(rows, [42]);
+        .decode_as::<(Int4,)>()?;
+    assert_eq!(rows, [(42,)]);
     drop(statement);
 
     let error = client.execute::<()>("SELECT 1 / 0", ());
@@ -297,9 +317,9 @@ fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_queryin
 
     client.execute::<()>("ROLLBACK", ())?;
     let rows = client
-        .query::<()>("SELECT 43::int4", ())
-        .decode(|row| row.try_get::<i32>(0))?;
-    assert_eq!(rows, [43]);
+        .query::<()>("SELECT 43::int4, NULL::text", ())
+        .decode_as::<(Int4,)>()?;
+    assert_eq!(rows, [(43,)]);
     Ok(())
 }
 

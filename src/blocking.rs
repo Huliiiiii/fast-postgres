@@ -1,8 +1,9 @@
 use std::future::Future;
 use std::io::{Read, Write};
 
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt};
 
+use crate::RowTypes;
 use crate::client::{Client, PrepareError, Query, QueryError, Rows, Statement};
 use crate::driver::BlockingDriver;
 use crate::error::{ExecuteError, SubmitError};
@@ -13,7 +14,7 @@ async fn collect_rows<'a, T, F>(
     query: impl Future<Output = Result<Rows<'a, F>, SubmitError>>,
 ) -> Result<Vec<T>, QueryError>
 where
-    F: for<'row> FnMut(Row<'row>) -> Result<T, DecodeError> + 'a,
+    Rows<'a, F>: Stream<Item = Result<T, QueryError>>,
 {
     let mut rows = query.await?;
     let result = rows.by_ref().try_collect().await;
@@ -93,7 +94,7 @@ impl<S: Read + Write> BlockingClient<S> {
 }
 
 /// A query with typed parameters on a blocking client.
-#[must_use = "call decode to execute the query"]
+#[must_use = "call decode or decode_as to execute the query"]
 pub struct BlockingQuery<'client, 'statement, 'params, S, P: ParameterTypes> {
     driver: &'client mut BlockingDriver<S>,
     query: Query<'client, 'statement, 'params, P>,
@@ -106,5 +107,28 @@ impl<S: Read + Write, P: ParameterTypes> BlockingQuery<'_, '_, '_, S, P> {
         F: for<'row> FnMut(Row<'row>) -> Result<T, DecodeError>,
     {
         self.driver.run(collect_rows(self.query.decode(decode)))
+    }
+
+    /// Executes the query and returns the decoded tuples after command completion.
+    ///
+    /// Decodes each row into the owned tuple described by [`R`](RowTypes).
+    /// The markers in `R` must match the PostgreSQL types of the leading result columns in order.
+    /// Any remaining columns are ignored.
+    ///
+    /// ```no_run
+    /// use std::io::{Read, Write};
+    ///
+    /// use fast_postgres::{BlockingClient, QueryError, params::Int4};
+    ///
+    /// fn query<S: Read + Write>(client: &mut BlockingClient<S>) -> Result<(), QueryError> {
+    ///     let rows = client
+    ///         .query::<(Int4,)>("SELECT $1, NULL::text", (42,))
+    ///         .decode_as::<(Int4,)>()?;
+    ///     assert_eq!(rows, [(42,)]);
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn decode_as<R: RowTypes>(self) -> Result<Vec<R::Values>, QueryError> {
+        self.driver.run(collect_rows(self.query.decode_as::<R>()))
     }
 }

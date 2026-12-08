@@ -31,6 +31,7 @@ const READ_CHUNK_SIZE: usize = 32 * 1024;
 
 pub(crate) enum RowStreamEvent {
     RowDescription(Box<[ColumnMeta]>),
+    NoData,
     Rows(RowFrames),
 }
 

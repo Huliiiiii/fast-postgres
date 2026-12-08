@@ -162,7 +162,7 @@ impl Flight {
             }
             BackendMessage::NoData => match &mut self.kind {
                 InFlight::Prepare { response, .. } => response.handle(PrepareMessage::NoData)?,
-                InFlight::Query { .. } => {}
+                InFlight::Query { .. } => return Ok(Some(RowStreamEvent::NoData)),
                 kind => return Err(kind.unexpected_message("NoData")),
             },
             BackendMessage::Complete(command_tag)

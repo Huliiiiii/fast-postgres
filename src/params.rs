@@ -6,7 +6,18 @@ use bytes::BytesMut;
 use postgres_types::{Format, IsNull, ToSql, Type};
 
 mod sealed {
+    use std::num::NonZeroU32;
+
+    use postgres_types::{FromSql, ToSql, Type};
+
     use super::{BytesMut, Error, IsNull, ParameterTypes};
+
+    pub trait TypeRepr: 'static {
+        const PG_TYPE: Type;
+        const OID: NonZeroU32;
+        type Input<'a>: Send + Sync + ToSql;
+        type Output: for<'row> FromSql<'row> + 'static;
+    }
 
     /// The wire encoder uses this interface to encode values with different parameter markers.
     pub trait Bind {
@@ -26,7 +37,7 @@ mod sealed {
 }
 
 use sealed::Bind;
-pub(crate) use sealed::{Bindings, Encode};
+pub(crate) use sealed::{Bindings, Encode, TypeRepr};
 
 /// A marker trait for a PostgreSQL parameter type and its Rust representation.
 ///
@@ -46,53 +57,66 @@ pub trait ParameterType: 'static {
     ) -> Result<IsNull, Box<dyn Error + Send + Sync>>;
 }
 
-macro_rules! parameter_types {
-    ($($marker:ident => ($pg:ident, $oid:literal, $value:ty)),+ $(,)?) => {
+macro_rules! builtin_types {
+    ($($marker:ident => ($pg:ident, $oid:literal, $input:ty, $output:ty)),+ $(,)?) => {
         $(
-            #[doc = concat!("Parameter marker for `Type::", stringify!($pg), "` with Rust values of type `", stringify!($value), "`.")]
+            #[doc = concat!("PostgreSQL `Type::", stringify!($pg), "` marker.")]
+            #[doc = ""]
+            #[doc = concat!("Bind as `", stringify!($input), "` and decode as `", stringify!($output), "`.")]
             pub struct $marker;
 
-            impl ParameterType for $marker {
+            impl TypeRepr for $marker {
+                const PG_TYPE: Type = Type::$pg;
                 const OID: NonZeroU32 = NonZeroU32::new($oid).unwrap();
-                type Value<'a> = $value;
+                type Input<'a> = $input;
+                type Output = $output;
+            }
+
+            impl ParameterType for $marker {
+                const OID: NonZeroU32 = <Self as TypeRepr>::OID;
+                type Value<'a> = <Self as TypeRepr>::Input<'a>;
 
                 fn encode(
                     value: &Self::Value<'_>,
                     buffer: &mut BytesMut,
                 ) -> Result<IsNull, Box<dyn Error + Send + Sync>> {
-                    value.to_sql(&Type::$pg, buffer)
+                    value.to_sql(&Self::PG_TYPE, buffer)
                 }
             }
         )+
 
         #[cfg(test)]
         #[test]
-        fn builtin_parameters_use_the_types_their_values_encode() {
+        fn builtin_type_mappings_use_consistent_oids_and_compatible_codecs() {
+            use postgres_types::FromSql;
+
             $(
-                assert_eq!($marker::OID.get(), Type::$pg.oid());
-                assert!(<<$marker as ParameterType>::Value<'static> as ToSql>::accepts(&Type::$pg));
+                let pg_type = <$marker as TypeRepr>::PG_TYPE;
+                assert_eq!(<$marker as ParameterType>::OID.get(), pg_type.oid());
+                assert!(<<$marker as ParameterType>::Value<'static> as ToSql>::accepts(&pg_type));
+                assert!(<<$marker as TypeRepr>::Output as FromSql>::accepts(&pg_type));
             )+
         }
     };
 }
 
-parameter_types! {
-    Bool => (BOOL, 16, bool),
-    Int2 => (INT2, 21, i16),
-    Int4 => (INT4, 23, i32),
-    Int8 => (INT8, 20, i64),
-    Float4 => (FLOAT4, 700, f32),
-    Float8 => (FLOAT8, 701, f64),
-    Text => (TEXT, 25, &'a str),
-    Bytea => (BYTEA, 17, &'a [u8]),
-    BoolArray => (BOOL_ARRAY, 1000, &'a [bool]),
-    Int2Array => (INT2_ARRAY, 1005, &'a [i16]),
-    Int4Array => (INT4_ARRAY, 1007, &'a [i32]),
-    Int8Array => (INT8_ARRAY, 1016, &'a [i64]),
-    Float4Array => (FLOAT4_ARRAY, 1021, &'a [f32]),
-    Float8Array => (FLOAT8_ARRAY, 1022, &'a [f64]),
-    TextArray => (TEXT_ARRAY, 1009, &'a [&'a str]),
-    ByteaArray => (BYTEA_ARRAY, 1001, &'a [&'a [u8]]),
+builtin_types! {
+    Bool => (BOOL, 16, bool, bool),
+    Int2 => (INT2, 21, i16, i16),
+    Int4 => (INT4, 23, i32, i32),
+    Int8 => (INT8, 20, i64, i64),
+    Float4 => (FLOAT4, 700, f32, f32),
+    Float8 => (FLOAT8, 701, f64, f64),
+    Text => (TEXT, 25, &'a str, String),
+    Bytea => (BYTEA, 17, &'a [u8], Vec<u8>),
+    BoolArray => (BOOL_ARRAY, 1000, &'a [bool], Vec<bool>),
+    Int2Array => (INT2_ARRAY, 1005, &'a [i16], Vec<i16>),
+    Int4Array => (INT4_ARRAY, 1007, &'a [i32], Vec<i32>),
+    Int8Array => (INT8_ARRAY, 1016, &'a [i64], Vec<i64>),
+    Float4Array => (FLOAT4_ARRAY, 1021, &'a [f32], Vec<f32>),
+    Float8Array => (FLOAT8_ARRAY, 1022, &'a [f64], Vec<f64>),
+    TextArray => (TEXT_ARRAY, 1009, &'a [&'a str], Vec<String>),
+    ByteaArray => (BYTEA_ARRAY, 1001, &'a [&'a [u8]], Vec<Vec<u8>>),
 }
 
 /// A marker type for an optional value.
@@ -112,6 +136,13 @@ impl<T: ParameterType> ParameterType for Nullable<T> {
             None => Ok(IsNull::Yes),
         }
     }
+}
+
+impl<T: TypeRepr> TypeRepr for Nullable<T> {
+    const PG_TYPE: Type = T::PG_TYPE;
+    const OID: NonZeroU32 = T::OID;
+    type Input<'a> = Option<T::Input<'a>>;
+    type Output = Option<T::Output>;
 }
 
 struct Binding<'a, 'value, T: ParameterType>(&'a T::Value<'value>);
