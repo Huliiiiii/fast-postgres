@@ -9,7 +9,7 @@ use postgres_protocol::message::backend::{
 use crate::client::{PrepareError, StatementHandle, TransactionError};
 use crate::driver::{LeaseReturnCallback, RowStreamEvent, TransactionFinishRequest};
 use crate::error::{DatabaseError, DispatchFailure, ProtocolError, RequestError, SessionEnd};
-use crate::wire::{BackendMessage, ColumnMeta, CommandTag};
+use crate::wire::{BackendMessage, CommandTag};
 
 use super::prepare::{PrepareMessage, PrepareResponse};
 
@@ -139,17 +139,32 @@ impl Flight {
 
     pub(super) fn handle_message(
         &mut self,
-        message: BackendMessage,
-    ) -> Result<Option<Box<[ColumnMeta]>>, SessionEnd> {
+        message: BackendMessage<'_>,
+    ) -> Result<Option<RowStreamEvent>, SessionEnd> {
         match message {
-            BackendMessage::Description(None)
-                if let InFlight::Prepare { response, .. } = &mut self.kind =>
-            {
-                response.handle(PrepareMessage::NoData)?;
+            BackendMessage::RowDescription(description) => {
+                let operation = self.sent.then(|| self.kind.operation());
+                let decode_error = |source| SessionEnd::decode_message(operation, source);
+                match &mut self.kind {
+                    InFlight::Prepare { response, .. } => {
+                        description.validate().map_err(decode_error)?;
+                        response.handle(PrepareMessage::RowDescription)?;
+                    }
+                    kind @ InFlight::Query { .. } => {
+                        if kind.active_row_sender().is_some() {
+                            let columns = description.collect_columns().map_err(decode_error)?;
+                            return Ok(Some(RowStreamEvent::RowDescription(columns)));
+                        }
+                        description.validate().map_err(decode_error)?;
+                    }
+                    kind => return Err(kind.unexpected_message("RowDescription")),
+                }
             }
-            BackendMessage::Description(columns) if matches!(self.kind, InFlight::Query { .. }) => {
-                return Ok(columns);
-            }
+            BackendMessage::NoData => match &mut self.kind {
+                InFlight::Prepare { response, .. } => response.handle(PrepareMessage::NoData)?,
+                InFlight::Query { .. } => {}
+                kind => return Err(kind.unexpected_message("NoData")),
+            },
             BackendMessage::Complete(command_tag)
                 if matches!(
                     self.kind,
@@ -169,18 +184,17 @@ impl Flight {
             BackendMessage::Error { error, .. } => {
                 self.error.get_or_insert(error);
             }
-            BackendMessage::Other(PARSE_COMPLETE_TAG)
-                if let InFlight::Prepare { response, .. } = &mut self.kind =>
-            {
-                response.handle(PrepareMessage::ParseComplete)?;
-            }
-            BackendMessage::Other(PARSE_COMPLETE_TAG | BIND_COMPLETE_TAG)
+            message @ BackendMessage::Other(PARSE_COMPLETE_TAG) => match &mut self.kind {
+                InFlight::Prepare { response, .. } => {
+                    response.handle(PrepareMessage::ParseComplete)?;
+                }
+                InFlight::Query { .. } => {}
+                kind => return Err(kind.unexpected_message(&message.name())),
+            },
+            BackendMessage::Other(BIND_COMPLETE_TAG)
                 if matches!(self.kind, InFlight::Query { .. }) => {}
             BackendMessage::Other(CLOSE_COMPLETE_TAG) if matches!(self.kind, InFlight::Close) => {}
-            message => {
-                let actual = message.name();
-                return Err(self.kind.unexpected_message(&actual));
-            }
+            message => return Err(self.kind.unexpected_message(&message.name())),
         }
         Ok(None)
     }

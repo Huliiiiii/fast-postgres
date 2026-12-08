@@ -68,21 +68,17 @@ impl BackendReceiver {
         }
     }
 
-    /// Decodes the first message in the receive buffer and consumes its frame on success.
+    /// Decodes the first frame in the receive buffer.
     pub(super) fn decode(
-        &mut self,
+        &self,
         tag: u8,
         length: usize,
-    ) -> Result<BackendMessage, BackendDecodeError> {
-        let message = BackendMessage::decode(tag, &self.buffer[HEADER_LEN..length])?;
-        self.buffer.advance(length);
-        Ok(message)
+    ) -> Result<BackendMessage<'_>, BackendDecodeError> {
+        BackendMessage::decode(tag, &self.buffer[HEADER_LEN..length])
     }
 
-    pub(super) fn validate_row_description(&mut self, length: usize) -> Result<(), ProtocolError> {
-        wire::validate_row_description(&self.buffer[HEADER_LEN..length])?;
+    pub(super) fn consume_frame(&mut self, length: usize) {
         self.buffer.advance(length);
-        Ok(())
     }
 
     /// Consumes a ParameterDescription frame and returns the server's OIDs only if they differ from `expected`.

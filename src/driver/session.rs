@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use asyncband::mpsc;
 use postgres_protocol::message::backend::{
     DATA_ROW_TAG, NOTICE_RESPONSE_TAG, NOTIFICATION_RESPONSE_TAG, PARAMETER_DESCRIPTION_TAG,
-    PARAMETER_STATUS_TAG, READY_FOR_QUERY_TAG, ROW_DESCRIPTION_TAG,
+    PARAMETER_STATUS_TAG, READY_FOR_QUERY_TAG,
 };
 
 use super::{ControlMessage, Request, RequestCommand, RowStreamEvent, TransactionFinishRequest};
@@ -497,28 +497,6 @@ impl Session {
         Ok(())
     }
 
-    fn decode_backend_message(
-        &mut self,
-        tag: u8,
-        length: usize,
-    ) -> Result<BackendMessage, SessionEnd> {
-        self.backend_receiver
-            .decode(tag, length)
-            .map_err(|error| match error {
-                BackendDecodeError::Protocol(source) => {
-                    let operation = self
-                        .flights
-                        .front()
-                        .filter(|flight| flight.sent)
-                        .map(|flight| flight.kind.operation());
-                    SessionEnd::decode_message(operation, source)
-                }
-                BackendDecodeError::UnsupportedClientEncoding { reported } => {
-                    SessionEnd::unsupported_client_encoding(reported)
-                }
-            })
-    }
-
     fn handle_parameter_description(&mut self, length: usize) -> Result<(), SessionEnd> {
         let flight = self.flights.front_mut().ok_or_else(|| {
             SessionEnd::protocol(ProtocolError::new(
@@ -540,33 +518,55 @@ impl Session {
 
     fn handle_backend_message(
         &mut self,
-        message: BackendMessage,
+        tag: u8,
+        length: usize,
         now: impl FnOnce() -> Instant,
     ) -> Result<(), SessionEnd> {
+        let message = self
+            .backend_receiver
+            .decode(tag, length)
+            .map_err(|error| match error {
+                BackendDecodeError::Protocol(source) => {
+                    let operation = self
+                        .flights
+                        .front()
+                        .filter(|flight| flight.sent)
+                        .map(|flight| flight.kind.operation());
+                    SessionEnd::decode_message(operation, source)
+                }
+                BackendDecodeError::UnsupportedClientEncoding { reported } => {
+                    SessionEnd::unsupported_client_encoding(reported)
+                }
+            })?;
+
         match message {
             BackendMessage::Other(
                 PARAMETER_STATUS_TAG | NOTICE_RESPONSE_TAG | NOTIFICATION_RESPONSE_TAG,
-            ) => return Ok(()),
-            BackendMessage::Ready(status) => return self.complete_sync(status, now),
+            ) => {}
+            BackendMessage::Ready(status) => {
+                self.backend_receiver.consume_frame(length);
+                return self.complete_sync(status, now);
+            }
             BackendMessage::Error { error, fatal: true } => {
                 return Err(SessionEnd::fatal(error));
             }
-            _ => {}
-        }
+            message => {
+                let flight = self.flights.front_mut().ok_or_else(|| {
+                    let actual = message.name();
+                    SessionEnd::protocol(ProtocolError::new(format!(
+                        "received {actual} with no request in flight"
+                    )))
+                })?;
 
-        let flight = self.flights.front_mut().ok_or_else(|| {
-            let actual = message.name();
-            SessionEnd::protocol(ProtocolError::new(format!(
-                "received {actual} with no request in flight"
-            )))
-        })?;
-
-        if let Some(columns) = flight.handle_message(message)?
-            && let Some(row_events_tx) = flight.kind.active_row_sender()
-        {
-            self.backend_receiver
-                .deliver_row_event(row_events_tx, RowStreamEvent::RowDescription(columns));
+                if let Some(event) = flight.handle_message(message)?
+                    && let Some(row_events_tx) = flight.kind.active_row_sender()
+                {
+                    self.backend_receiver
+                        .deliver_row_event(row_events_tx, event);
+                }
+            }
         }
+        self.backend_receiver.consume_frame(length);
         Ok(())
     }
 
@@ -626,18 +626,8 @@ impl Session {
 
             if tag == PARAMETER_DESCRIPTION_TAG {
                 self.handle_parameter_description(length)?;
-            } else if tag == ROW_DESCRIPTION_TAG
-                && let Some(flight) = self.flights.front_mut()
-                && let operation = flight.sent.then(|| flight.kind.operation())
-                && let InFlight::Prepare { response, .. } = &mut flight.kind
-            {
-                self.backend_receiver
-                    .validate_row_description(length)
-                    .map_err(|source| SessionEnd::decode_message(operation, source))?;
-                response.handle(PrepareMessage::RowDescription)?;
             } else {
-                let message = self.decode_backend_message(tag, length)?;
-                self.handle_backend_message(message, &now)?;
+                self.handle_backend_message(tag, length, &now)?;
             }
 
             if tag == READY_FOR_QUERY_TAG || index + 1 == MAX_BUFFERED_RESPONSES {
