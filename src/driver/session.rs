@@ -199,16 +199,8 @@ impl Session {
         self.backend_receiver.retry_row_delivery();
     }
 
-    fn release_idle_batch_buffers(&mut self) {
-        if self.flights.is_empty() {
-            self.backend_receiver.release_batch_buffers();
-        }
-    }
-
     pub(super) fn discard_write(&mut self) {
         if let Some(flight) = self.flights.discard_staged() {
-            self.release_idle_batch_buffers();
-
             if self.cleanup_deadline.is_some() {
                 let cause = if self.lease.is_returning() {
                     DispatchFailure::LeaseInactive
@@ -428,7 +420,6 @@ impl Session {
     ) -> Result<(), SessionEnd> {
         let flight = self.flights.pop_ready()?;
         self.transaction.set_status(status);
-        self.release_idle_batch_buffers();
 
         if matches!(
             flight.kind,
@@ -496,6 +487,7 @@ impl Session {
                     ))));
                 }
 
+                self.backend_receiver.release_batch_buffers();
                 self.backend_receiver.release_large_buffer();
                 let generation = self.lease.finish_reset();
                 self.cleanup_deadline = None;
