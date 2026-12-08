@@ -1,5 +1,3 @@
-use std::num::NonZeroUsize;
-
 use asyncband::mpsc;
 use bytes::{Buf, BytesMut};
 use postgres_protocol::message::backend::DATA_ROW_TAG;
@@ -11,10 +9,6 @@ use crate::wire::{
     TARGET_ROW_BATCH_BYTES,
 };
 
-/// Minimum size of the first `DataRow` frame for sharing the receive buffer.
-const MIN_FIRST_ROW_BYTES_FOR_SHARING: usize = 4 * 1024;
-/// Maximum backing capacity of a shareable receive buffer.
-const MAX_SHARED_BUFFER_BYTES: usize = 2 * TARGET_ROW_BATCH_BYTES;
 /// Maximum receive buffer capacity to retain for the next borrower.
 const MAX_IDLE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum length of a byte slice.
@@ -26,49 +20,11 @@ struct PendingRowDelivery {
     event: RowStreamEvent,
 }
 
-/// Tracks the capacity of the allocation behind the receive buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReceiveCapacity {
-    /// The driver known the capacity of the buffer. So we don't need to track it.
-    Untracked,
-    /// On the next read, the driver moves unread bytes into a new buffer of known capacity.
-    TrackOnNextRead,
-    Tracked(NonZeroUsize),
-}
-
-impl ReceiveCapacity {
-    fn backing_capacity(self) -> Option<NonZeroUsize> {
-        match self {
-            Self::Tracked(capacity) => Some(capacity),
-            Self::Untracked | Self::TrackOnNextRead => None,
-        }
-    }
-}
-
-/// Takes a batch of complete `DataRow` frames from the front of `buffer`.
-/// `batch_bytes` is the total size of the frame headers and bodies.
-fn take_row_frames(
-    buffer: &mut BytesMut,
-    pool: &mut BatchBufferPool,
-    batch_bytes: usize,
-    capacity: Option<NonZeroUsize>,
-) -> RowFrames {
-    if let Some(capacity) = capacity.map(NonZeroUsize::get)
-        && capacity <= MAX_SHARED_BUFFER_BYTES
-        && batch_bytes >= capacity.div_ceil(2)
-    {
-        RowFrames::shared(buffer.split_to(batch_bytes).freeze())
-    } else {
-        let batch = pool.copy_from_slice(&buffer[..batch_bytes]);
-        buffer.advance(batch_bytes);
-        batch
-    }
-}
-
 /// The receiver for PostgreSQL backend messages.
 pub(in crate::driver) struct BackendReceiver {
     buffer: BytesMut,
-    receive_capacity: ReceiveCapacity,
+    /// Capacity of the entire backing allocation.
+    backing_capacity: usize,
     /// A temporary store for a row event when the query's row channel is full.
     pending_delivery: Option<PendingRowDelivery>,
     batch_pool: BatchBufferPool,
@@ -78,7 +34,7 @@ impl BackendReceiver {
     pub(super) fn new() -> Self {
         Self {
             buffer: BytesMut::new(),
-            receive_capacity: ReceiveCapacity::Untracked,
+            backing_capacity: 0,
             pending_delivery: None,
             batch_pool: BatchBufferPool::default(),
         }
@@ -153,13 +109,9 @@ impl BackendReceiver {
 
     /// Releases excess receive buffer capacity after a session reset.
     pub(super) fn release_large_buffer(&mut self) {
-        if self
-            .receive_capacity
-            .backing_capacity()
-            .is_some_and(|capacity| capacity.get() > MAX_IDLE_BUFFER_BYTES)
-        {
+        if self.backing_capacity > MAX_IDLE_BUFFER_BYTES {
             self.buffer = BytesMut::from(self.buffer.as_ref());
-            self.receive_capacity = ReceiveCapacity::Untracked;
+            self.backing_capacity = self.buffer.capacity();
         }
     }
 
@@ -182,29 +134,28 @@ impl BackendReceiver {
         if needed > MAX_BUFFER_BYTES {
             return Err(SessionEnd::response_too_large());
         }
-        let replace = match self.receive_capacity {
-            ReceiveCapacity::Untracked => needed > MAX_SHARED_BUFFER_BYTES,
-            ReceiveCapacity::TrackOnNextRead => true,
-            ReceiveCapacity::Tracked(_) => !self.buffer.try_reclaim(bytes.len()),
-        };
-        if replace {
-            let capacity = if needed <= MAX_SHARED_BUFFER_BYTES {
-                needed
-            } else {
-                let mut capacity = needed.next_power_of_two().min(MAX_BUFFER_BYTES);
-                if let Ok(Some((_, frame_bytes))) = wire::parse_frame_header(&self.buffer) {
-                    // Allow up to one extra chunk of capacity because a socket read can cross the frame boundary.
-                    let frame_with_read_ahead = frame_bytes + READ_CHUNK_SIZE;
-                    capacity = capacity.min(frame_with_read_ahead.max(needed));
-                }
-                capacity
-            };
+        // Try to reclaim the consumed prefix when the receive buffer is empty.
+        // A shared row batch can still be using that prefix.
+        let reclaimed = self.buffer.is_empty()
+            && self
+                .buffer
+                .try_reclaim(self.backing_capacity.max(bytes.len()));
+        if !reclaimed && !self.buffer.try_reclaim(bytes.len()) {
+            let mut capacity = needed
+                .max(HEADER_LEN)
+                .next_power_of_two()
+                .min(MAX_BUFFER_BYTES);
+            if needed > READ_CHUNK_SIZE
+                && let Ok(Some((_, frame_bytes))) = wire::parse_frame_header(&self.buffer)
+            {
+                // Allow up to one extra chunk of capacity because a socket read can cross the frame boundary.
+                let frame_with_read_ahead = frame_bytes + READ_CHUNK_SIZE;
+                capacity = capacity.min(frame_with_read_ahead.max(needed));
+            }
             debug_assert!(needed <= capacity);
             let mut buffer = BytesMut::with_capacity(capacity);
             buffer.extend_from_slice(&self.buffer);
-            self.receive_capacity = ReceiveCapacity::Tracked(
-                NonZeroUsize::new(buffer.capacity()).expect("nonempty read allocation"),
-            );
+            self.backing_capacity = buffer.capacity();
             self.buffer = buffer;
         }
         self.buffer.extend_from_slice(bytes);
@@ -287,20 +238,13 @@ impl BackendReceiver {
             self.buffer.advance(batch_bytes);
             return;
         };
-        let capacity = if first_frame_bytes >= MIN_FIRST_ROW_BYTES_FOR_SHARING {
-            if self.receive_capacity == ReceiveCapacity::Untracked {
-                self.receive_capacity = ReceiveCapacity::TrackOnNextRead;
-            }
-            self.receive_capacity.backing_capacity()
+        let frames = if batch_bytes >= self.backing_capacity.div_ceil(2) {
+            RowFrames::shared(self.buffer.split_to(batch_bytes).freeze())
         } else {
-            None
+            let frames = self.batch_pool.copy_from_slice(&self.buffer[..batch_bytes]);
+            self.buffer.advance(batch_bytes);
+            frames
         };
-        let frames = take_row_frames(
-            &mut self.buffer,
-            &mut self.batch_pool,
-            batch_bytes,
-            capacity,
-        );
         self.deliver_row_event(row_events_tx, RowStreamEvent::Rows(frames));
     }
 }
