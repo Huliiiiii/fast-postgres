@@ -273,6 +273,7 @@ impl<'row> Row<'row> {
         Ok(range.as_ref().map(|range| &self.data[range.clone()]))
     }
 
+    #[inline(always)]
     pub(crate) fn raw_value(&self, index: usize) -> Option<&'row [u8]> {
         self.values[index]
             .as_ref()
