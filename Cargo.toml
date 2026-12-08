@@ -13,6 +13,7 @@ tokio = ["dep:futures-rustls", "dep:rustls", "dep:tokio", "dep:tokio-util"]
 asyncband = { version = "0.8", features = ["mpsc", "semaphore"] }
 bytes = "1"
 # TODO: Switch request completion back to asyncband when its receiver-disconnection API is released.
+# Then remeasure waker registrations and request performance through the driver.
 # https://github.com/apache/asyncband/pull/491
 futures-channel = "0.3"
 futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }

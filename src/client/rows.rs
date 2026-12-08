@@ -37,7 +37,7 @@ enum RowStream {
 
 enum Completion {
     Pending(oneshot::Receiver<Result<Option<u64>, RequestError>>),
-    Complete(Result<Option<u64>, RequestError>),
+    Complete(Option<u64>),
 }
 
 /// A stream of decoded query rows.
@@ -76,7 +76,7 @@ impl<'a, F> Rows<'a, F> {
     ///
     /// Returns `None` while completion is pending, after failure, or if no count was reported.
     pub fn rows_affected(&self) -> Option<u64> {
-        if let Completion::Complete(Ok(affected)) = self.completion {
+        if let Completion::Complete(affected) = self.completion {
             affected
         } else {
             None
@@ -85,12 +85,13 @@ impl<'a, F> Rows<'a, F> {
 
     /// Discards unread rows and waits for the command result.
     ///
-    /// Returns the row count from PostgreSQL, or `None` if no count was reported.
+    /// Returns the row count from PostgreSQL, if available.
+    /// Request errors already yielded by the stream are consumed.
     pub async fn discard(self) -> Result<Option<u64>, RequestError> {
         drop(self.stream);
         let completion_recv = match self.completion {
             Completion::Pending(completion_recv) => completion_recv,
-            Completion::Complete(result) => return result,
+            Completion::Complete(affected) => return Ok(affected),
         };
 
         completion_recv
@@ -151,11 +152,15 @@ where
         };
         let result = ready!(Pin::new(completion_recv).poll(cx))
             .unwrap_or_else(|error| Err(RequestError::completion_lost(error)));
-        let item = match &result {
-            Ok(_) => None,
-            Err(error) => Some(Err(QueryError::Request(error.clone()))),
-        };
-        rows.completion = Completion::Complete(result);
-        Poll::Ready(item)
+        match result {
+            Ok(affected) => {
+                rows.completion = Completion::Complete(affected);
+                Poll::Ready(None)
+            }
+            Err(error) => {
+                rows.completion = Completion::Complete(None);
+                Poll::Ready(Some(Err(QueryError::Request(error))))
+            }
+        }
     }
 }

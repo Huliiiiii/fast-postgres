@@ -1594,10 +1594,7 @@ fn row_stream_delivers_complete_rows_as_a_fragmented_response_arrives() {
                 if error.code() == "22012")
             );
             assert!(rows.next().await.is_none());
-            assert!(
-                matches!(rows.discard().await, Err(RequestError::Database(error))
-                if error.code() == "22012")
-            );
+            assert_eq!(rows.discard().await.unwrap(), None);
         };
 
         let server = async {
