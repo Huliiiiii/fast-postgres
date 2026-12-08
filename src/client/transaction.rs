@@ -1,11 +1,11 @@
 use std::future::Future;
 
 use crate::driver::{RequestCommand, TransactionFinishRequest};
-use crate::error::{ExecuteError, RequestError, SubmitError};
+use crate::error::{ExecuteError, RequestError};
 use crate::params::ParameterTypes;
-use crate::wire::{DecodeError, Row};
 
-use super::{PrepareError, Query, RequestScope, Rows, Statement};
+use super::scope::QueryStatement;
+use super::{PrepareError, Query, RequestScope, Statement};
 
 /// Why committing a transaction or releasing a savepoint failed.
 #[derive(Debug, thiserror::Error)]
@@ -72,7 +72,7 @@ impl<'a> Transaction<'a> {
         sql: &'sql str,
         params: P::Values<'params>,
     ) -> Query<'transaction, 'sql, 'params, P> {
-        Query::new(self.scope, sql, params)
+        Query::new(self.scope, QueryStatement::Text(sql), params)
     }
 
     /// Executes SQL with the specified parameter types.
@@ -94,16 +94,17 @@ impl<'a> Transaction<'a> {
         self.scope.prepare::<P>(sql)
     }
 
-    pub fn query_prepared<P: ParameterTypes, T, F>(
-        &self,
-        statement: &Statement<P>,
-        values: P::Values<'_>,
-        decode: F,
-    ) -> impl Future<Output = Result<Rows<'_, F>, SubmitError>>
-    where
-        F: for<'row> FnMut(Row<'row>) -> Result<T, DecodeError>,
-    {
-        self.scope.query_prepared(statement, values, decode)
+    /// Builds a query from a prepared statement.
+    pub fn query_prepared<'transaction, 'statement, 'params, P: ParameterTypes>(
+        &'transaction self,
+        statement: &'statement Statement<P>,
+        values: P::Values<'params>,
+    ) -> Query<'transaction, 'statement, 'params, P> {
+        Query::new(
+            self.scope,
+            QueryStatement::Prepared(&statement.handle),
+            values,
+        )
     }
 
     /// Executes a prepared statement.

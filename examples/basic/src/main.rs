@@ -56,7 +56,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .prepare::<(Bool,)>("SELECT id, title FROM example_tasks WHERE done = $1 ORDER BY id")
         .await?;
     let mut pending = client
-        .query_prepared(&by_status, (false,), |row| {
+        .query_prepared(&by_status, (false,))
+        .decode(|row| {
             let title: &str = row.try_get(1)?;
             Ok(Task {
                 id: row.try_get(0)?,

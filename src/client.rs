@@ -13,11 +13,10 @@ pub use transaction::{Transaction, TransactionError};
 use std::future::Future;
 
 use crate::driver::{ControlMessage, DriverHandle};
-use crate::error::{ExecuteError, RequestError, SubmitError};
+use crate::error::{ExecuteError, RequestError};
 use crate::params::ParameterTypes;
-use crate::wire::{DecodeError, Row};
 
-use self::scope::RequestScope;
+use self::scope::{QueryStatement, RequestScope};
 
 /// A handle for running commands on a single PostgreSQL connection.
 pub struct Client {
@@ -86,7 +85,7 @@ impl Client {
         sql: &'sql str,
         params: P::Values<'params>,
     ) -> Query<'client, 'sql, 'params, P> {
-        Query::new(self.scope(), sql, params)
+        Query::new(self.scope(), QueryStatement::Text(sql), params)
     }
 
     /// Executes SQL with the specified parameter types.
@@ -100,7 +99,15 @@ impl Client {
         self.scope().execute::<P>(sql, params)
     }
 
-    /// Prepares SQL with the PostgreSQL types specified by `P`.
+    /// Prepares SQL with the parameter types in `P`.
+    pub fn prepare<P: ParameterTypes>(
+        &self,
+        sql: &str,
+    ) -> impl Future<Output = Result<Statement<P>, PrepareError>> {
+        self.scope().prepare::<P>(sql)
+    }
+
+    /// Builds a query from a prepared statement.
     ///
     /// ```no_run
     /// use fast_postgres::{Client, params::{Int4, Nullable, Text}};
@@ -111,7 +118,8 @@ impl Client {
     ///     let rows = {
     ///         let name = String::from("Grace");
     ///         client
-    ///             .query_prepared(&stmt, (42, Some(name.as_str())), |row| {
+    ///             .query_prepared(&stmt, (42, Some(name.as_str())))
+    ///             .decode(|row| {
     ///                 Ok((row.try_get::<i32>(0)?, row.try_get::<Option<String>>(1)?))
     ///             })
     ///             .await?
@@ -123,24 +131,16 @@ impl Client {
     ///     Ok(())
     /// }
     /// ```
-    pub fn prepare<P: ParameterTypes>(
-        &self,
-        sql: &str,
-    ) -> impl Future<Output = Result<Statement<P>, PrepareError>> {
-        self.scope().prepare::<P>(sql)
-    }
-
-    /// Submits a typed prepared statement.
-    pub fn query_prepared<P: ParameterTypes, T, F>(
-        &self,
-        statement: &Statement<P>,
-        values: P::Values<'_>,
-        decode: F,
-    ) -> impl Future<Output = Result<Rows<'_, F>, SubmitError>>
-    where
-        F: for<'row> FnMut(Row<'row>) -> Result<T, DecodeError>,
-    {
-        self.scope().query_prepared(statement, values, decode)
+    pub fn query_prepared<'client, 'statement, 'params, P: ParameterTypes>(
+        &'client self,
+        statement: &'statement Statement<P>,
+        values: P::Values<'params>,
+    ) -> Query<'client, 'statement, 'params, P> {
+        Query::new(
+            self.scope(),
+            QueryStatement::Prepared(&statement.handle),
+            values,
+        )
     }
 
     /// Executes a typed prepared statement.

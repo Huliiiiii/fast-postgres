@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 
 use futures_util::{StreamExt, TryStreamExt};
 
-use crate::client::{Client, PrepareError, QueryError, Rows, Statement};
+use crate::client::{Client, PrepareError, Query, QueryError, Rows, Statement};
 use crate::driver::BlockingDriver;
 use crate::error::{ExecuteError, SubmitError};
 use crate::params::ParameterTypes;
@@ -67,41 +67,36 @@ impl<S: Read + Write> BlockingClient<S> {
             .run(self.client.execute_prepared(statement, values))
     }
 
-    /// Builds a query with explicitly typed parameters. Call [`BlockingQuery::decode`] to execute it.
+    /// Builds a query with explicitly typed parameters.
     pub fn query<'client, 'sql, 'params, P: ParameterTypes>(
         &'client mut self,
         sql: &'sql str,
         values: P::Values<'params>,
     ) -> BlockingQuery<'client, 'sql, 'params, S, P> {
         BlockingQuery {
-            client: self,
-            sql,
-            values,
+            driver: &mut self.driver,
+            query: self.client.query::<P>(sql, values),
         }
     }
 
-    /// Executes a prepared statement and collects the decoded rows.
-    pub fn query_prepared<P: ParameterTypes, T, F>(
-        &mut self,
-        statement: &Statement<P>,
-        values: P::Values<'_>,
-        decode: F,
-    ) -> Result<Vec<T>, QueryError>
-    where
-        F: for<'row> FnMut(Row<'row>) -> Result<T, DecodeError>,
-    {
-        self.driver.run(collect_rows(
-            self.client.query_prepared(statement, values, decode),
-        ))
+    /// Builds a query from a prepared statement.
+    pub fn query_prepared<'client, 'statement, 'params, P: ParameterTypes>(
+        &'client mut self,
+        statement: &'statement Statement<P>,
+        values: P::Values<'params>,
+    ) -> BlockingQuery<'client, 'statement, 'params, S, P> {
+        BlockingQuery {
+            driver: &mut self.driver,
+            query: self.client.query_prepared(statement, values),
+        }
     }
 }
 
-/// A SQL query with explicitly typed parameters on a blocking client.
+/// A query with typed parameters on a blocking client.
 #[must_use = "call decode to execute the query"]
-pub struct BlockingQuery<'client, 'sql, 'params, S, P: ParameterTypes> {
-    client: &'client mut BlockingClient<S>,
-    sql: &'sql str,
-    values: P::Values<'params>,
+pub struct BlockingQuery<'client, 'statement, 'params, S, P: ParameterTypes> {
+    driver: &'client mut BlockingDriver<S>,
+    query: Query<'client, 'statement, 'params, P>,
 }
 
 impl<S: Read + Write, P: ParameterTypes> BlockingQuery<'_, '_, '_, S, P> {
@@ -110,11 +105,6 @@ impl<S: Read + Write, P: ParameterTypes> BlockingQuery<'_, '_, '_, S, P> {
     where
         F: for<'row> FnMut(Row<'row>) -> Result<T, DecodeError>,
     {
-        self.client.driver.run(collect_rows(
-            self.client
-                .client
-                .query::<P>(self.sql, self.values)
-                .decode(decode),
-        ))
+        self.driver.run(collect_rows(self.query.decode(decode)))
     }
 }

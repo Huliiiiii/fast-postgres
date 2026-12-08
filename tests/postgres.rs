@@ -107,7 +107,8 @@ fn queries_and_prepared_statements_return_typed_values() -> Result<(), Box<dyn s
         assert_eq!(rows, [(123, None, vec![1, 2, 3])]);
         let statement = client.prepare::<(Int4,)>("SELECT $1::int4 + 1").await?;
         let rows = client
-            .query_prepared(&statement, (41_i32,), |row| row.try_get::<i32>(0))
+            .query_prepared(&statement, (41_i32,))
+            .decode(|row| row.try_get::<i32>(0))
             .await?
             .try_collect::<Vec<_>>()
             .await?;
@@ -130,7 +131,8 @@ fn a_prepared_fetch_uses_the_recreated_cursors_columns() -> Result<(), Box<dyn s
         tx.execute::<()>("DECLARE c CURSOR FOR SELECT 2 AS renamed", ())
             .await?;
         let rows = tx
-            .query_prepared(&statement, (), |row| {
+            .query_prepared(&statement, ())
+            .decode(|row| {
                 assert_eq!(row.columns()[0].name(), "renamed");
                 row.try_get::<i32>(0)
             })
@@ -146,7 +148,8 @@ fn a_prepared_fetch_uses_the_recreated_cursors_columns() -> Result<(), Box<dyn s
         )
         .await?;
         let rows = tx
-            .query_prepared(&statement, (), |row| {
+            .query_prepared(&statement, ())
+            .decode(|row| {
                 assert_eq!(row.columns().len(), 2);
                 assert_eq!(row.columns()[0].name(), "value");
                 assert_eq!(row.columns()[1].name(), "extra");
@@ -158,9 +161,8 @@ fn a_prepared_fetch_uses_the_recreated_cursors_columns() -> Result<(), Box<dyn s
         assert_eq!(rows, [(3, 13), (4, 14)]);
 
         let mut rows = tx
-            .query_prepared::<_, (), _>(&statement, (), |_| {
-                panic!("an exhausted cursor must not decode a row")
-            })
+            .query_prepared(&statement, ())
+            .decode::<(), _>(|_| panic!("an exhausted cursor must not decode a row"))
             .await?;
         assert!(rows.try_next().await?.is_none());
         drop(rows);
@@ -184,7 +186,8 @@ fn prepare_rejects_undeclared_parameters_and_the_connection_remains_usable()
 
         let statement = client.prepare::<(Int4,)>("SELECT $1::int4").await?;
         let rows = client
-            .query_prepared(&statement, (42,), |row| row.try_get::<i32>(0))
+            .query_prepared(&statement, (42,))
+            .decode(|row| row.try_get::<i32>(0))
             .await?
             .try_collect::<Vec<_>>()
             .await?;
@@ -215,7 +218,10 @@ fn query_and_execute_preserve_optional_row_counts() -> Result<(), Box<dyn std::e
             let rows = client.query::<()>(sql, ()).decode(|_| Ok(())).await?;
             assert_eq!(rows.discard().await?, expected, "{sql}");
 
-            let mut rows = client.query_prepared(&statement, (), |_| Ok(())).await?;
+            let mut rows = client
+                .query_prepared(&statement, ())
+                .decode(|_| Ok(()))
+                .await?;
             while rows.try_next().await?.is_some() {}
             assert_eq!(rows.rows_affected(), expected, "{sql}");
         }
@@ -232,7 +238,8 @@ fn a_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
         client.execute::<()>("BEGIN", ()).await?;
         let statement = client.prepare::<()>("SELECT 42::int4").await?;
         let rows = client
-            .query_prepared(&statement, (), |row| row.try_get::<i32>(0))
+            .query_prepared(&statement, ())
+            .decode(|row| row.try_get::<i32>(0))
             .await?
             .try_collect::<Vec<_>>()
             .await?;
@@ -271,7 +278,9 @@ fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_queryin
     let mut client = startup_config().connect_blocking_on(socket)?;
     client.execute::<()>("BEGIN", ())?;
     let statement = client.prepare::<()>("SELECT 42::int4")?;
-    let rows = client.query_prepared(&statement, (), |row| row.try_get::<i32>(0))?;
+    let rows = client
+        .query_prepared(&statement, ())
+        .decode(|row| row.try_get::<i32>(0))?;
     assert_eq!(rows, [42]);
     drop(statement);
 
@@ -536,7 +545,8 @@ fn queries_accept_large_bytea_parameters() -> Result<(), Box<dyn std::error::Err
         let statement = client.prepare::<(Bytea,)>(sql).await?;
         assert_eq!(
             client
-                .query_prepared(&statement, (&payload,), |row| row.try_get::<i32>(0))
+                .query_prepared(&statement, (&payload,))
+                .decode(|row| row.try_get::<i32>(0))
                 .await?
                 .try_collect::<Vec<_>>()
                 .await?,

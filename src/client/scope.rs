@@ -11,7 +11,7 @@ use crate::wire::{self, PortalDescription};
 
 use super::{NamedStatement, PrepareError, Rows, Statement, StatementHandle, Transaction};
 
-enum QueryStatement<'a> {
+pub(super) enum QueryStatement<'a> {
     Text(&'a str),
     Prepared(&'a StatementHandle),
 }
@@ -147,7 +147,7 @@ impl<'a> RequestScope<'a> {
         self.enqueue(slot, make_request, Bytes::new())
     }
 
-    fn send_query<P: ParameterTypes, F>(
+    pub(super) fn query<P: ParameterTypes, F>(
         self,
         query: QueryStatement<'_>,
         values: P::Values<'_>,
@@ -199,24 +199,6 @@ impl<'a> RequestScope<'a> {
                 .unwrap_or_else(|error| Err(RequestError::completion_lost(error)))
                 .map_err(ExecuteError::from)
         }
-    }
-
-    pub(super) fn query<P: ParameterTypes, F>(
-        self,
-        sql: &str,
-        values: P::Values<'_>,
-        decode: F,
-    ) -> impl Future<Output = Result<Rows<'a, F>, SubmitError>> {
-        self.send_query::<P, _>(QueryStatement::Text(sql), values, decode)
-    }
-
-    pub(super) fn query_prepared<P: ParameterTypes, F>(
-        self,
-        statement: &Statement<P>,
-        values: P::Values<'_>,
-        decode: F,
-    ) -> impl Future<Output = Result<Rows<'a, F>, SubmitError>> {
-        self.send_query::<P, _>(QueryStatement::Prepared(&statement.handle), values, decode)
     }
 
     pub(super) fn execute<P: ParameterTypes>(

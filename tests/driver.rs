@@ -315,7 +315,8 @@ fn a_blocking_prepared_query_reports_a_server_error_after_decoding_a_row() {
         let statement = client.prepare::<()>(QUERY).unwrap();
         let mut first_row_decoded_tx = Some(first_row_decoded_tx);
         let error = client
-            .query_prepared(&statement, (), |row| {
+            .query_prepared(&statement, ())
+            .decode(|row| {
                 let value = row.try_get::<i32>(0)?;
                 if let Some(sender) = first_row_decoded_tx.take() {
                     assert_eq!(value, 12);
@@ -1395,7 +1396,8 @@ fn prepared_queries_describe_each_portal_before_decoding_rows() {
             let statement = client.prepare::<(Text,)>(QUERY).await.unwrap();
             for (parameter, expected) in [("foo", 3), ("quux", 4)] {
                 let mut rows = client
-                    .query_prepared(&statement, (parameter,), |row| row.try_get::<i32>(0))
+                    .query_prepared(&statement, (parameter,))
+                    .decode(|row| row.try_get::<i32>(0))
                     .await
                     .unwrap();
                 assert_eq!(rows.next().await.unwrap().unwrap(), expected);
@@ -1442,9 +1444,8 @@ fn a_prepared_command_with_no_result_columns_returns_an_empty_stream() {
                 .await
                 .unwrap();
             let mut rows = client
-                .query_prepared::<_, (), _>(&statement, (), |_| {
-                    panic!("an UPDATE without RETURNING must not decode a row")
-                })
+                .query_prepared(&statement, ())
+                .decode::<(), _>(|_| panic!("an UPDATE without RETURNING must not decode a row"))
                 .await
                 .unwrap();
             assert!(rows.next().await.is_none());
