@@ -551,22 +551,31 @@ fn startup_completes_when_a_notice_larger_than_one_mebibyte_precedes_authenticat
 
 #[test]
 fn execute_binds_parameter_formats_and_values_in_placeholder_order() {
+    enum TextValue<'a> {
+        Text(&'a str),
+        NullAfterWrite,
+    }
+
     struct TextInput;
 
     impl ParameterType for TextInput {
         const OID: NonZeroU32 = Text::OID;
         const FORMAT: Format = Format::Text;
-        type Value<'a> = &'a str;
+        type Value<'a> = TextValue<'a>;
 
         fn encode(
             value: &Self::Value<'_>,
             buffer: &mut BytesMut,
         ) -> Result<IsNull, Box<dyn std::error::Error + Send + Sync>> {
-            buffer.extend_from_slice(value.as_bytes());
-            if *value == "discarded" {
-                Ok(IsNull::Yes)
-            } else {
-                Ok(IsNull::No)
+            match value {
+                TextValue::Text(text) => {
+                    buffer.extend_from_slice(text.as_bytes());
+                    Ok(IsNull::No)
+                }
+                TextValue::NullAfterWrite => {
+                    buffer.put_u8(b'x');
+                    Ok(IsNull::Yes)
+                }
             }
         }
     }
@@ -576,9 +585,16 @@ fn execute_binds_parameter_formats_and_values_in_placeholder_order() {
         let client = async {
             let client = connect(address, &driver_tx).await.unwrap();
             client
-                .execute::<(Nullable<TextInput>, TextInput, Int4, Nullable<TextInput>)>(
-                    "SELECT $1, $2, $3, $4",
-                    (None, "discarded", 42, Some("abc")),
+                .execute::<(Nullable<TextInput>, Int4, TextInput)>(
+                    "SELECT $1, $2, $3",
+                    (Some(TextValue::NullAfterWrite), 42, TextValue::Text("abc")),
+                )
+                .await
+                .unwrap();
+            client
+                .execute::<(TextInput, TextInput)>(
+                    "SELECT $1, $2",
+                    (TextValue::Text("a"), TextValue::Text("bc")),
                 )
                 .await
                 .unwrap();
@@ -586,33 +602,19 @@ fn execute_binds_parameter_formats_and_values_in_placeholder_order() {
         let server = async {
             let mut peer = Peer::accept(&listener).await;
             let parse = peer.read(b'P').await;
-            let mut oids = parse.strip_prefix(b"\0SELECT $1, $2, $3, $4\0").unwrap();
-            assert_eq!(oids.get_u16(), 4);
+            let mut oids = parse.strip_prefix(b"\0SELECT $1, $2, $3\0").unwrap();
+            assert_eq!(oids.get_u16(), 3);
             assert_eq!(
-                [
-                    oids.get_u32(),
-                    oids.get_u32(),
-                    oids.get_u32(),
-                    oids.get_u32()
-                ],
-                [25, 25, 23, 25]
+                [oids.get_u32(), oids.get_u32(), oids.get_u32()],
+                [25, 23, 25]
             );
             assert!(oids.is_empty());
 
             let bind = peer.read(b'B').await;
             let mut bind = bind.strip_prefix(b"\0\0").unwrap();
-            assert_eq!(bind.get_u16(), 4);
-            assert_eq!(
-                [
-                    bind.get_i16(),
-                    bind.get_i16(),
-                    bind.get_i16(),
-                    bind.get_i16()
-                ],
-                [0, 0, 1, 0]
-            );
-            assert_eq!(bind.get_u16(), 4);
-            assert_eq!(bind.get_i32(), -1);
+            assert_eq!(bind.get_u16(), 3);
+            assert_eq!([bind.get_i16(), bind.get_i16(), bind.get_i16()], [0, 1, 0]);
+            assert_eq!(bind.get_u16(), 3);
             assert_eq!(bind.get_i32(), -1);
             assert_eq!(bind.get_i32(), 4);
             assert_eq!(bind.get_i32(), 42);
@@ -620,6 +622,24 @@ fn execute_binds_parameter_formats_and_values_in_placeholder_order() {
             assert_eq!(&bind[..3], b"abc");
             assert_eq!(&bind[3..], b"\0\x01\0\x01");
 
+            peer.execute_and_sync().await;
+            peer.send(b'1', b"").await;
+            peer.send(b'2', b"").await;
+            peer.command(b"SELECT 1\0", b"I").await;
+
+            peer.read(b'P').await;
+            let bind = peer.read(b'B').await;
+            let mut bind = bind.strip_prefix(b"\0\0").unwrap();
+            let format_count = bind.get_u16();
+            assert!(format_count <= 2);
+            for _ in 0..format_count {
+                assert_eq!(bind.get_i16(), 0);
+            }
+            assert_eq!(bind.get_u16(), 2);
+            assert_eq!(bind.get_i32(), 1);
+            assert_eq!(bind.get_u8(), b'a');
+            assert_eq!(bind.get_i32(), 2);
+            assert_eq!(&bind[..2], b"bc");
             peer.execute_and_sync().await;
             peer.send(b'1', b"").await;
             peer.send(b'2', b"").await;

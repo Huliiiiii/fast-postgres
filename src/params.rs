@@ -6,27 +6,31 @@ use bytes::BytesMut;
 use postgres_types::{Format, IsNull, ToSql, Type};
 
 mod sealed {
-    use super::{BytesMut, Error, Format, IsNull, ParameterTypes};
+    use super::{BytesMut, Error, IsNull, ParameterTypes};
 
     /// The wire encoder uses this interface to encode values with different parameter markers.
     pub trait Bind {
-        fn format(&self) -> Format;
-
         fn encode(&self, buffer: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Send + Sync>>;
     }
 
+    pub struct Bindings<'a> {
+        pub formats: &'static [i16],
+        pub values: &'a [&'a dyn Bind],
+    }
+
     pub trait Encode<P: ParameterTypes + ?Sized> {
-        fn with_bindings<R>(&self, bind: impl FnOnce(&[&dyn Bind]) -> R) -> R;
+        fn with_bindings<R>(&self, bind: impl FnOnce(&Bindings<'_>) -> R) -> R;
     }
 
     pub trait Sealed {}
 }
 
-pub(crate) use sealed::{Bind, Encode};
+use sealed::Bind;
+pub(crate) use sealed::{Bindings, Encode};
 
 /// A marker trait for a PostgreSQL parameter type and its Rust representation.
 ///
-/// Implement this trait on your custom types to use then in a [`ParameterTypes`] tuple.
+/// Implement this trait to bind custom PostgreSQL types in a [`ParameterTypes`] tuple.
 pub trait ParameterType: 'static {
     /// The object identifier (OID) of the parameter's type on the target server.
     const OID: NonZeroU32;
@@ -113,10 +117,6 @@ impl<T: ParameterType> ParameterType for Nullable<T> {
 struct Binding<'a, 'value, T: ParameterType>(&'a T::Value<'value>);
 
 impl<T: ParameterType> Bind for Binding<'_, '_, T> {
-    fn format(&self) -> Format {
-        T::FORMAT
-    }
-
     fn encode(&self, buffer: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Send + Sync>> {
         T::encode(self.0, buffer)
     }
@@ -140,8 +140,31 @@ impl ParameterTypes for () {
 impl sealed::Sealed for () {}
 
 impl Encode<()> for () {
-    fn with_bindings<R>(&self, bind: impl FnOnce(&[&dyn Bind]) -> R) -> R {
-        bind(&[])
+    fn with_bindings<R>(&self, bind: impl FnOnce(&Bindings<'_>) -> R) -> R {
+        bind(&Bindings {
+            formats: &[],
+            values: &[],
+        })
+    }
+}
+
+const fn bind_formats(formats: &[i16]) -> &[i16] {
+    let [first, rest @ ..] = formats else {
+        return formats;
+    };
+    let mut rest = rest;
+    while let [format, remaining @ ..] = rest {
+        if *format != *first {
+            return formats;
+        }
+        rest = remaining;
+    }
+
+    // Bind defaults to text with no format codes and applies a single code to every parameter.
+    if *first == 0 {
+        &[]
+    } else {
+        formats.split_at(1).0
     }
 }
 
@@ -157,9 +180,17 @@ macro_rules! parameter_tuples {
         impl<'a, $($marker: ParameterType),+> Encode<($($marker,)+)>
             for ($($marker::Value<'a>,)+)
         {
-            fn with_bindings<R>(&self, bind: impl FnOnce(&[&dyn Bind]) -> R) -> R {
+            fn with_bindings<R>(&self, bind: impl FnOnce(&Bindings<'_>) -> R) -> R {
                 let ($($value,)+) = self;
-                bind(&[$(&Binding::<$marker>($value)),+])
+                bind(&Bindings {
+                    formats: const { bind_formats(&[$(const {
+                        match $marker::FORMAT {
+                            Format::Text => 0,
+                            Format::Binary => 1,
+                        }
+                    }),+]) },
+                    values: &[$(&Binding::<$marker>($value)),+],
+                })
             }
         }
     };

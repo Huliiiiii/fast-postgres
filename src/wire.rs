@@ -11,10 +11,10 @@ use postgres_protocol::{
     IsNull,
     message::{backend::Header, frontend},
 };
-use postgres_types::{Format, FromSql, Type, WrongType};
+use postgres_types::{FromSql, Type, WrongType};
 
 use crate::error::{DatabaseError, ProtocolError, SubmitError};
-use crate::params::Bind;
+use crate::params::Bindings;
 
 pub(crate) const HEADER_LEN: usize = 5;
 /// Byte limit for grouping multiple `DataRow` frames into a batch.
@@ -747,11 +747,10 @@ fn remaining_bind_bytes(remaining: usize, encoded: usize) -> Result<usize, BindL
 const BIND_VALUE_LENGTH_BYTES: usize = size_of::<i32>();
 const BIND_RESULT_FORMAT_BYTES: usize = size_of::<u16>() + size_of::<i16>();
 
-fn bind_value_budget(name_bytes: usize, count: u16) -> Result<usize, SubmitError> {
-    let count = usize::from(count);
+fn bind_value_budget(name_bytes: usize, params: &Bindings<'_>) -> Result<usize, SubmitError> {
     let terminator_bytes = 2;
-    let parameter_format_bytes = size_of::<u16>() + count * size_of::<i16>();
-    let parameter_length_bytes = size_of::<u16>() + count * BIND_VALUE_LENGTH_BYTES;
+    let parameter_format_bytes = size_of::<u16>() + params.formats.len() * size_of::<i16>();
+    let parameter_length_bytes = size_of::<u16>() + params.values.len() * BIND_VALUE_LENGTH_BYTES;
     let overhead = HEADER_LEN
         + terminator_bytes
         + parameter_format_bytes
@@ -771,11 +770,9 @@ struct ParameterEncodeError {
 
 pub(crate) fn query(
     query: Query<'_>,
-    params: &[&dyn Bind],
+    params: &Bindings<'_>,
     description: PortalDescription,
 ) -> Result<Bytes, SubmitError> {
-    let count =
-        u16::try_from(params.len()).expect("parameter tuples should contain at most 21 parameters");
     let mut buffer = BytesMut::new();
 
     let name = match query {
@@ -786,7 +783,7 @@ pub(crate) fn query(
         Query::Prepared { statement_name } => statement_name,
     };
 
-    let mut value_budget = bind_value_budget(name.len(), count)?;
+    let mut value_budget = bind_value_budget(name.len(), params)?;
     let describe_portal = matches!(description, PortalDescription::Include);
     let describe_bytes = if describe_portal {
         HEADER_LEN + 2 // Portal discriminator and NUL for the unnamed portal.
@@ -802,11 +799,8 @@ pub(crate) fn query(
     frontend::bind(
         "",
         name,
-        params.iter().map(|value| match value.format() {
-            Format::Text => 0,
-            Format::Binary => 1,
-        }),
-        params,
+        params.formats.iter().copied(),
+        params.values,
         |value, buffer| {
             parameter += 1;
             let start = buffer.len();
@@ -874,6 +868,7 @@ pub(crate) fn simple(sql: &str) -> std::io::Result<Bytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::{Encode, Int4};
 
     #[test]
     fn parameter_status_rejects_invalid_strings_and_trailing_bytes() {
@@ -904,14 +899,27 @@ mod tests {
     fn parse_and_bind_enforce_the_limit_on_the_complete_message() {
         let max_bytes = 0x3fff_ffff;
         assert!(check_parse_length(1, max_bytes - 14, 1).is_ok());
-        assert_eq!(bind_value_budget(max_bytes - 21, 1).unwrap(), 0);
+        let bind_error = <_ as Encode<(Int4, Int4)>>::with_bindings(&(0, 0), |params| {
+            let cases: &[(&[i16], usize)] = &[(&[], 23), (&[1], 25), (&[0, 1], 27)];
+            for &(formats, overhead) in cases {
+                let bindings = Bindings {
+                    formats,
+                    values: params.values,
+                };
+                assert_eq!(
+                    bind_value_budget(max_bytes - overhead, &bindings).unwrap(),
+                    0
+                );
+            }
+            bind_value_budget(max_bytes - 24, params).unwrap_err()
+        });
 
         for (error, expected_message) in [
             (
                 check_parse_length(1, max_bytes - 13, 1).unwrap_err(),
                 "Parse",
             ),
-            (bind_value_budget(max_bytes - 20, 1).unwrap_err(), "Bind"),
+            (bind_error, "Bind"),
         ] {
             assert!(matches!(
                 error,
