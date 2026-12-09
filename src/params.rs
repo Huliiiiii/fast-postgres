@@ -16,8 +16,13 @@ mod sealed {
         const PG_TYPE: Type;
         const PG_TYPE_REF: &'static Type;
         const OID: NonZeroU32;
-        type Input<'a>: Send + Sync + ToSql;
+        type Input<'a>: Send + Sync + ToSql + 'a;
         type Output: for<'row> FromSql<'row> + 'static;
+    }
+
+    pub trait ArrayType: TypeRepr {
+        const ARRAY_TYPE: Type;
+        const ARRAY_OID: NonZeroU32;
     }
 
     /// The wire encoder uses this interface to encode values with different parameter markers.
@@ -37,7 +42,7 @@ mod sealed {
     pub trait Sealed {}
 }
 
-use sealed::Bind;
+use sealed::{ArrayType, Bind};
 pub(crate) use sealed::{Bindings, Encode, TypeRepr};
 
 /// A marker trait for a PostgreSQL parameter type and its Rust representation.
@@ -58,16 +63,54 @@ pub trait ParameterType: 'static {
     ) -> Result<IsNull, Box<dyn Error + Send + Sync>>;
 }
 
+/// A marker type for a one-dimensional PostgreSQL array of a built-in type.
+///
+/// Bind as a slice of the element's input type and decode as a `Vec` of its output type.
+/// Use `Array<Nullable<T>>` for nullable elements or `Nullable<Array<T>>` for a nullable array.
+pub struct Array<T>(PhantomData<fn() -> T>);
+
+impl<T: ArrayType> TypeRepr for Array<T> {
+    const PG_TYPE: Type = T::ARRAY_TYPE;
+    const PG_TYPE_REF: &'static Type = &T::ARRAY_TYPE;
+    const OID: NonZeroU32 = T::ARRAY_OID;
+    type Input<'a> = &'a [T::Input<'a>];
+    type Output = Vec<T::Output>;
+}
+
+impl<T: ArrayType> ParameterType for Array<T> {
+    const OID: NonZeroU32 = <Self as TypeRepr>::OID;
+    type Value<'a> = <Self as TypeRepr>::Input<'a>;
+
+    fn encode(
+        value: &Self::Value<'_>,
+        buffer: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Send + Sync>> {
+        value.to_sql(&Self::PG_TYPE, buffer)
+    }
+}
+
+#[cfg(test)]
+fn assert_builtin_type_mapping<T: TypeRepr + ParameterType>()
+where
+    T::Value<'static>: ToSql,
+{
+    use postgres_types::FromSql;
+
+    let pg_type = T::PG_TYPE_REF;
+    assert_eq!(<T as ParameterType>::OID.get(), pg_type.oid());
+    assert!(<T::Value<'static> as ToSql>::accepts(pg_type));
+    assert!(<T::Output as FromSql>::accepts(pg_type));
+}
+
 macro_rules! builtin_types {
-    ($($(#[$attribute:meta])* $marker:ident => ($pg:ident, $oid:literal, $input:ty, $output:ty)),+ $(,)?) => {
+    ($test:ident; $($marker:ident => ($pg:ident, $oid:literal, $input:ty, $output:ty),
+        ($array_pg:ident, $array_oid:literal);)+) => {
         $(
-            $(#[$attribute])*
             #[doc = concat!("PostgreSQL `Type::", stringify!($pg), "` marker.")]
             #[doc = ""]
             #[doc = concat!("Bind as `", stringify!($input), "` and decode as `", stringify!($output), "`.")]
             pub struct $marker;
 
-            $(#[$attribute])*
             impl TypeRepr for $marker {
                 const PG_TYPE: Type = Type::$pg;
                 const PG_TYPE_REF: &'static Type = &Type::$pg;
@@ -76,7 +119,11 @@ macro_rules! builtin_types {
                 type Output = $output;
             }
 
-            $(#[$attribute])*
+            impl ArrayType for $marker {
+                const ARRAY_TYPE: Type = Type::$array_pg;
+                const ARRAY_OID: NonZeroU32 = NonZeroU32::new($array_oid).unwrap();
+            }
+
             impl ParameterType for $marker {
                 const OID: NonZeroU32 = <Self as TypeRepr>::OID;
                 type Value<'a> = <Self as TypeRepr>::Input<'a>;
@@ -92,55 +139,34 @@ macro_rules! builtin_types {
 
         #[cfg(test)]
         #[test]
-        fn builtin_type_mappings_use_consistent_oids_and_compatible_codecs() {
-            use postgres_types::FromSql;
-
+        fn $test() {
             $(
-                $(#[$attribute])*
-                {
-                    let pg_type = <$marker as TypeRepr>::PG_TYPE;
-                    assert_eq!(<$marker as ParameterType>::OID.get(), pg_type.oid());
-                    assert!(<<$marker as ParameterType>::Value<'static> as ToSql>::accepts(&pg_type));
-                    assert!(<<$marker as TypeRepr>::Output as FromSql>::accepts(&pg_type));
-                }
+                assert_builtin_type_mapping::<$marker>();
+                assert_builtin_type_mapping::<Array<$marker>>();
             )+
         }
     };
 }
 
 builtin_types! {
-    Bool => (BOOL, 16, bool, bool),
-    Int2 => (INT2, 21, i16, i16),
-    Int4 => (INT4, 23, i32, i32),
-    Int8 => (INT8, 20, i64, i64),
-    Float4 => (FLOAT4, 700, f32, f32),
-    Float8 => (FLOAT8, 701, f64, f64),
-    Text => (TEXT, 25, &'a str, String),
-    Bytea => (BYTEA, 17, &'a [u8], Vec<u8>),
-    #[cfg(feature = "jiff")]
-    Date => (DATE, 1082, jiff::civil::Date, jiff::civil::Date),
-    #[cfg(feature = "jiff")]
-    Time => (TIME, 1083, jiff::civil::Time, jiff::civil::Time),
-    #[cfg(feature = "jiff")]
-    Timestamp => (TIMESTAMP, 1114, jiff::civil::DateTime, jiff::civil::DateTime),
-    #[cfg(feature = "jiff")]
-    Timestamptz => (TIMESTAMPTZ, 1184, jiff::Timestamp, jiff::Timestamp),
-    BoolArray => (BOOL_ARRAY, 1000, &'a [bool], Vec<bool>),
-    Int2Array => (INT2_ARRAY, 1005, &'a [i16], Vec<i16>),
-    Int4Array => (INT4_ARRAY, 1007, &'a [i32], Vec<i32>),
-    Int8Array => (INT8_ARRAY, 1016, &'a [i64], Vec<i64>),
-    Float4Array => (FLOAT4_ARRAY, 1021, &'a [f32], Vec<f32>),
-    Float8Array => (FLOAT8_ARRAY, 1022, &'a [f64], Vec<f64>),
-    TextArray => (TEXT_ARRAY, 1009, &'a [&'a str], Vec<String>),
-    ByteaArray => (BYTEA_ARRAY, 1001, &'a [&'a [u8]], Vec<Vec<u8>>),
-    #[cfg(feature = "jiff")]
-    DateArray => (DATE_ARRAY, 1182, &'a [jiff::civil::Date], Vec<jiff::civil::Date>),
-    #[cfg(feature = "jiff")]
-    TimeArray => (TIME_ARRAY, 1183, &'a [jiff::civil::Time], Vec<jiff::civil::Time>),
-    #[cfg(feature = "jiff")]
-    TimestampArray => (TIMESTAMP_ARRAY, 1115, &'a [jiff::civil::DateTime], Vec<jiff::civil::DateTime>),
-    #[cfg(feature = "jiff")]
-    TimestamptzArray => (TIMESTAMPTZ_ARRAY, 1185, &'a [jiff::Timestamp], Vec<jiff::Timestamp>),
+    builtin_type_mappings_use_consistent_oids_and_compatible_codecs;
+    Bool => (BOOL, 16, bool, bool), (BOOL_ARRAY, 1000);
+    Int2 => (INT2, 21, i16, i16), (INT2_ARRAY, 1005);
+    Int4 => (INT4, 23, i32, i32), (INT4_ARRAY, 1007);
+    Int8 => (INT8, 20, i64, i64), (INT8_ARRAY, 1016);
+    Float4 => (FLOAT4, 700, f32, f32), (FLOAT4_ARRAY, 1021);
+    Float8 => (FLOAT8, 701, f64, f64), (FLOAT8_ARRAY, 1022);
+    Text => (TEXT, 25, &'a str, String), (TEXT_ARRAY, 1009);
+    Bytea => (BYTEA, 17, &'a [u8], Vec<u8>), (BYTEA_ARRAY, 1001);
+}
+
+#[cfg(feature = "jiff")]
+builtin_types! {
+    jiff_type_mappings_use_consistent_oids_and_compatible_codecs;
+    Date => (DATE, 1082, jiff::civil::Date, jiff::civil::Date), (DATE_ARRAY, 1182);
+    Time => (TIME, 1083, jiff::civil::Time, jiff::civil::Time), (TIME_ARRAY, 1183);
+    Timestamp => (TIMESTAMP, 1114, jiff::civil::DateTime, jiff::civil::DateTime), (TIMESTAMP_ARRAY, 1115);
+    Timestamptz => (TIMESTAMPTZ, 1184, jiff::Timestamp, jiff::Timestamp), (TIMESTAMPTZ_ARRAY, 1185);
 }
 
 /// A marker type for an optional value.
@@ -168,6 +194,11 @@ impl<T: TypeRepr> TypeRepr for Nullable<T> {
     const OID: NonZeroU32 = T::OID;
     type Input<'a> = Option<T::Input<'a>>;
     type Output = Option<T::Output>;
+}
+
+impl<T: ArrayType> ArrayType for Nullable<T> {
+    const ARRAY_TYPE: Type = T::ARRAY_TYPE;
+    const ARRAY_OID: NonZeroU32 = T::ARRAY_OID;
 }
 
 struct Binding<'a, 'value, T: ParameterType>(&'a T::Value<'value>);

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use fast_postgres::error::{DispatchFailure, ExecuteError, RequestError, SubmitError};
-use fast_postgres::params::{Bytea, Int4, Int4Array, Nullable, ParameterType, Text};
+use fast_postgres::params::{Array, Bytea, Int4, Nullable, ParameterType, Text};
 use fast_postgres::postgres_types::{Format, IsNull};
 use fast_postgres::{
     Config, DecodeErrorKind, Endpoint, Pool, PrepareError, QueryError, StartupConfig, Tls,
@@ -91,15 +91,36 @@ fn queries_and_prepared_statements_return_typed_values() -> Result<(), Box<dyn s
         let config = config();
         let client = config.connect_smol().await?;
         let rows = client
-            .query::<(DecimalInt4, Nullable<Int4>, Int4Array)>(
-                "SELECT $1::int4, $2::int4, $3::int4[], true, NULL::text",
-                ("123", None, &[1, 2, 3]),
+            .query::<(
+                DecimalInt4,
+                Nullable<Int4>,
+                Array<Int4>,
+                Array<Nullable<Text>>,
+                Nullable<Array<Int4>>,
+            )>(
+                "SELECT $1::int4, $2::int4, $3::int4[], $4, $5, true, NULL::text",
+                ("123", None, &[1, 2, 3], &[Some("value"), None], None),
             )
-            .decode_as::<(Int4, Nullable<Int4>, Int4Array)>()
+            .decode_as::<(
+                Int4,
+                Nullable<Int4>,
+                Array<Int4>,
+                Array<Nullable<Text>>,
+                Nullable<Array<Int4>>,
+            )>()
             .await?
             .try_collect::<Vec<_>>()
             .await?;
-        assert_eq!(rows, [(123, None, vec![1, 2, 3])]);
+        assert_eq!(
+            rows,
+            [(
+                123,
+                None,
+                vec![1, 2, 3],
+                vec![Some(String::from("value")), None],
+                None,
+            )]
+        );
         let rows = {
             let statement = client
                 .prepare::<(Int4, Text)>("SELECT $1 + n, CASE WHEN n = 1 THEN $2 END, true FROM generate_series(1, 2) n ORDER BY n")
