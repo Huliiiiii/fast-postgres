@@ -44,7 +44,7 @@ macro_rules! row_tuples {
             fn decode<'row>(
                 value: impl Fn(usize) -> Option<&'row [u8]>,
             ) -> Result<($($marker::Output,)+), DecodeError> {
-                Ok(($(decode_value($index, &$marker::PG_TYPE, value($index))?,)+))
+                Ok(($(decode_value($index, $marker::PG_TYPE_REF, value($index))?,)+))
             }
         }
     };

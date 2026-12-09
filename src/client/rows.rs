@@ -126,13 +126,14 @@ impl<'a, F> Rows<'a, F> {
         {
             if let Some(current) = batch {
                 let data = current.next_row();
-                let decoded = self
-                    .columns
-                    .as_deref()
-                    .ok_or_else(|| ProtocolError::new("DataRow without RowDescription"))
-                    .and_then(|columns| Row::new(columns, data, &mut self.values))
-                    .map_err(QueryError::InvalidRow)
-                    .and_then(|row| decode(&mut self.decoder, row).map_err(QueryError::Decode));
+                let row = match self.columns.as_deref() {
+                    Some(columns) => Row::new(columns, data, &mut self.values),
+                    None => Err(ProtocolError::new("DataRow without RowDescription")),
+                };
+                let decoded = match row {
+                    Ok(row) => decode(&mut self.decoder, row).map_err(QueryError::Decode),
+                    Err(error) => Err(QueryError::InvalidRow(error)),
+                };
                 if decoded.is_err() {
                     self.stream = RowStream::Failed;
                 } else if current.is_empty() {

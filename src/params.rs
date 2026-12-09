@@ -14,6 +14,7 @@ mod sealed {
 
     pub trait TypeRepr: 'static {
         const PG_TYPE: Type;
+        const PG_TYPE_REF: &'static Type;
         const OID: NonZeroU32;
         type Input<'a>: Send + Sync + ToSql;
         type Output: for<'row> FromSql<'row> + 'static;
@@ -69,6 +70,7 @@ macro_rules! builtin_types {
             $(#[$attribute])*
             impl TypeRepr for $marker {
                 const PG_TYPE: Type = Type::$pg;
+                const PG_TYPE_REF: &'static Type = &Type::$pg;
                 const OID: NonZeroU32 = NonZeroU32::new($oid).unwrap();
                 type Input<'a> = $input;
                 type Output = $output;
@@ -150,6 +152,7 @@ impl<T: ParameterType> ParameterType for Nullable<T> {
 
 impl<T: TypeRepr> TypeRepr for Nullable<T> {
     const PG_TYPE: Type = T::PG_TYPE;
+    const PG_TYPE_REF: &'static Type = T::PG_TYPE_REF;
     const OID: NonZeroU32 = T::OID;
     type Input<'a> = Option<T::Input<'a>>;
     type Output = Option<T::Output>;
