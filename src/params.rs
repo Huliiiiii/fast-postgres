@@ -58,13 +58,15 @@ pub trait ParameterType: 'static {
 }
 
 macro_rules! builtin_types {
-    ($($marker:ident => ($pg:ident, $oid:literal, $input:ty, $output:ty)),+ $(,)?) => {
+    ($($(#[$attribute:meta])* $marker:ident => ($pg:ident, $oid:literal, $input:ty, $output:ty)),+ $(,)?) => {
         $(
+            $(#[$attribute])*
             #[doc = concat!("PostgreSQL `Type::", stringify!($pg), "` marker.")]
             #[doc = ""]
             #[doc = concat!("Bind as `", stringify!($input), "` and decode as `", stringify!($output), "`.")]
             pub struct $marker;
 
+            $(#[$attribute])*
             impl TypeRepr for $marker {
                 const PG_TYPE: Type = Type::$pg;
                 const OID: NonZeroU32 = NonZeroU32::new($oid).unwrap();
@@ -72,6 +74,7 @@ macro_rules! builtin_types {
                 type Output = $output;
             }
 
+            $(#[$attribute])*
             impl ParameterType for $marker {
                 const OID: NonZeroU32 = <Self as TypeRepr>::OID;
                 type Value<'a> = <Self as TypeRepr>::Input<'a>;
@@ -91,10 +94,13 @@ macro_rules! builtin_types {
             use postgres_types::FromSql;
 
             $(
-                let pg_type = <$marker as TypeRepr>::PG_TYPE;
-                assert_eq!(<$marker as ParameterType>::OID.get(), pg_type.oid());
-                assert!(<<$marker as ParameterType>::Value<'static> as ToSql>::accepts(&pg_type));
-                assert!(<<$marker as TypeRepr>::Output as FromSql>::accepts(&pg_type));
+                $(#[$attribute])*
+                {
+                    let pg_type = <$marker as TypeRepr>::PG_TYPE;
+                    assert_eq!(<$marker as ParameterType>::OID.get(), pg_type.oid());
+                    assert!(<<$marker as ParameterType>::Value<'static> as ToSql>::accepts(&pg_type));
+                    assert!(<<$marker as TypeRepr>::Output as FromSql>::accepts(&pg_type));
+                }
             )+
         }
     };
@@ -109,6 +115,10 @@ builtin_types! {
     Float8 => (FLOAT8, 701, f64, f64),
     Text => (TEXT, 25, &'a str, String),
     Bytea => (BYTEA, 17, &'a [u8], Vec<u8>),
+    #[cfg(feature = "jiff")]
+    Date => (DATE, 1082, jiff::civil::Date, jiff::civil::Date),
+    #[cfg(feature = "jiff")]
+    Timestamptz => (TIMESTAMPTZ, 1184, jiff::Timestamp, jiff::Timestamp),
     BoolArray => (BOOL_ARRAY, 1000, &'a [bool], Vec<bool>),
     Int2Array => (INT2_ARRAY, 1005, &'a [i16], Vec<i16>),
     Int4Array => (INT4_ARRAY, 1007, &'a [i32], Vec<i32>),
