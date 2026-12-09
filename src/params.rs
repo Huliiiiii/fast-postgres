@@ -120,6 +120,10 @@ builtin_types! {
     #[cfg(feature = "jiff")]
     Date => (DATE, 1082, jiff::civil::Date, jiff::civil::Date),
     #[cfg(feature = "jiff")]
+    Time => (TIME, 1083, jiff::civil::Time, jiff::civil::Time),
+    #[cfg(feature = "jiff")]
+    Timestamp => (TIMESTAMP, 1114, jiff::civil::DateTime, jiff::civil::DateTime),
+    #[cfg(feature = "jiff")]
     Timestamptz => (TIMESTAMPTZ, 1184, jiff::Timestamp, jiff::Timestamp),
     BoolArray => (BOOL_ARRAY, 1000, &'a [bool], Vec<bool>),
     Int2Array => (INT2_ARRAY, 1005, &'a [i16], Vec<i16>),
@@ -129,6 +133,14 @@ builtin_types! {
     Float8Array => (FLOAT8_ARRAY, 1022, &'a [f64], Vec<f64>),
     TextArray => (TEXT_ARRAY, 1009, &'a [&'a str], Vec<String>),
     ByteaArray => (BYTEA_ARRAY, 1001, &'a [&'a [u8]], Vec<Vec<u8>>),
+    #[cfg(feature = "jiff")]
+    DateArray => (DATE_ARRAY, 1182, &'a [jiff::civil::Date], Vec<jiff::civil::Date>),
+    #[cfg(feature = "jiff")]
+    TimeArray => (TIME_ARRAY, 1183, &'a [jiff::civil::Time], Vec<jiff::civil::Time>),
+    #[cfg(feature = "jiff")]
+    TimestampArray => (TIMESTAMP_ARRAY, 1115, &'a [jiff::civil::DateTime], Vec<jiff::civil::DateTime>),
+    #[cfg(feature = "jiff")]
+    TimestamptzArray => (TIMESTAMPTZ_ARRAY, 1185, &'a [jiff::Timestamp], Vec<jiff::Timestamp>),
 }
 
 /// A marker type for an optional value.
