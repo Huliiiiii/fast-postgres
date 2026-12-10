@@ -34,3 +34,7 @@ async-io = "2"
 asyncband = { version = "0.8", features = ["oneshot"] }
 futures-executor = "0.3"
 smol = "2"
+
+[lints.clippy]
+nursery = "warn"
+pedantic = "warn"
