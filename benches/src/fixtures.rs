@@ -164,6 +164,7 @@ pub(super) fn wide_text_fixture() -> &'static [&'static str] {
         "CREATE TEMP TABLE bench_pagila_wide_text (
             film_id integer PRIMARY KEY, description text NOT NULL
         )",
+        "ALTER TABLE pg_temp.bench_pagila_wide_text ALTER COLUMN description SET STORAGE PLAIN",
         "INSERT INTO pg_temp.bench_pagila_wide_text
          SELECT film_id, left(
                 '[' || lpad(film_id::text, GREATEST(3, length(film_id::text)), '0') || ']' || chr(10) ||
