@@ -33,6 +33,7 @@ mod sealed {
     pub struct Bindings<'a> {
         pub formats: &'static [i16],
         pub values: &'a [&'a dyn Bind],
+        pub size_hint: usize,
     }
 
     pub trait Encode<P: ParameterTypes + ?Sized> {
@@ -61,6 +62,13 @@ pub trait ParameterType: 'static {
         value: &Self::Value<'_>,
         buffer: &mut BytesMut,
     ) -> Result<IsNull, Box<dyn Error + Send + Sync>>;
+
+    /// The estimated size of the encoded value in bytes.
+    ///
+    /// The client uses this hint only to reserve buffer space.
+    fn size_hint(_value: &Self::Value<'_>) -> usize {
+        0
+    }
 }
 
 /// A marker type for a one-dimensional PostgreSQL array of a built-in type.
@@ -104,7 +112,7 @@ where
 
 macro_rules! builtin_types {
     ($test:ident; $($marker:ident => ($pg:ident, $oid:literal, $input:ty, $output:ty),
-        ($array_pg:ident, $array_oid:literal);)+) => {
+        ($array_pg:ident, $array_oid:literal), |$value:pat_param| $size_hint:expr;)+) => {
         $(
             #[doc = concat!("PostgreSQL `Type::", stringify!($pg), "` marker.")]
             #[doc = ""]
@@ -134,6 +142,10 @@ macro_rules! builtin_types {
                 ) -> Result<IsNull, Box<dyn Error + Send + Sync>> {
                     value.to_sql(&Self::PG_TYPE, buffer)
                 }
+
+                fn size_hint($value: &Self::Value<'_>) -> usize {
+                    $size_hint
+                }
             }
         )+
 
@@ -150,23 +162,23 @@ macro_rules! builtin_types {
 
 builtin_types! {
     builtin_type_mappings_use_consistent_oids_and_compatible_codecs;
-    Bool => (BOOL, 16, bool, bool), (BOOL_ARRAY, 1000);
-    Int2 => (INT2, 21, i16, i16), (INT2_ARRAY, 1005);
-    Int4 => (INT4, 23, i32, i32), (INT4_ARRAY, 1007);
-    Int8 => (INT8, 20, i64, i64), (INT8_ARRAY, 1016);
-    Float4 => (FLOAT4, 700, f32, f32), (FLOAT4_ARRAY, 1021);
-    Float8 => (FLOAT8, 701, f64, f64), (FLOAT8_ARRAY, 1022);
-    Text => (TEXT, 25, &'a str, String), (TEXT_ARRAY, 1009);
-    Bytea => (BYTEA, 17, &'a [u8], Vec<u8>), (BYTEA_ARRAY, 1001);
+    Bool => (BOOL, 16, bool, bool), (BOOL_ARRAY, 1000), |_| 1;
+    Int2 => (INT2, 21, i16, i16), (INT2_ARRAY, 1005), |_| 2;
+    Int4 => (INT4, 23, i32, i32), (INT4_ARRAY, 1007), |_| 4;
+    Int8 => (INT8, 20, i64, i64), (INT8_ARRAY, 1016), |_| 8;
+    Float4 => (FLOAT4, 700, f32, f32), (FLOAT4_ARRAY, 1021), |_| 4;
+    Float8 => (FLOAT8, 701, f64, f64), (FLOAT8_ARRAY, 1022), |_| 8;
+    Text => (TEXT, 25, &'a str, String), (TEXT_ARRAY, 1009), |value| value.len();
+    Bytea => (BYTEA, 17, &'a [u8], Vec<u8>), (BYTEA_ARRAY, 1001), |value| value.len();
 }
 
 #[cfg(feature = "jiff")]
 builtin_types! {
     jiff_type_mappings_use_consistent_oids_and_compatible_codecs;
-    Date => (DATE, 1082, jiff::civil::Date, jiff::civil::Date), (DATE_ARRAY, 1182);
-    Time => (TIME, 1083, jiff::civil::Time, jiff::civil::Time), (TIME_ARRAY, 1183);
-    Timestamp => (TIMESTAMP, 1114, jiff::civil::DateTime, jiff::civil::DateTime), (TIMESTAMP_ARRAY, 1115);
-    Timestamptz => (TIMESTAMPTZ, 1184, jiff::Timestamp, jiff::Timestamp), (TIMESTAMPTZ_ARRAY, 1185);
+    Date => (DATE, 1082, jiff::civil::Date, jiff::civil::Date), (DATE_ARRAY, 1182), |_| 4;
+    Time => (TIME, 1083, jiff::civil::Time, jiff::civil::Time), (TIME_ARRAY, 1183), |_| 8;
+    Timestamp => (TIMESTAMP, 1114, jiff::civil::DateTime, jiff::civil::DateTime), (TIMESTAMP_ARRAY, 1115), |_| 8;
+    Timestamptz => (TIMESTAMPTZ, 1184, jiff::Timestamp, jiff::Timestamp), (TIMESTAMPTZ_ARRAY, 1185), |_| 8;
 }
 
 /// A marker type for an optional value.
@@ -185,6 +197,10 @@ impl<T: ParameterType> ParameterType for Nullable<T> {
             Some(value) => T::encode(value, buffer),
             None => Ok(IsNull::Yes),
         }
+    }
+
+    fn size_hint(value: &Self::Value<'_>) -> usize {
+        value.as_ref().map_or(0, T::size_hint)
     }
 }
 
@@ -231,6 +247,7 @@ impl Encode<()> for () {
         bind(&Bindings {
             formats: &[],
             values: &[],
+            size_hint: 0,
         })
     }
 }
@@ -277,6 +294,7 @@ macro_rules! parameter_tuples {
                         }
                     }),+]) },
                     values: &[$(&Binding::<$marker>($value)),+],
+                    size_hint: 0usize$(.saturating_add($marker::size_hint($value)))+,
                 })
             }
         }

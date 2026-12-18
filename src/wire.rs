@@ -865,7 +865,13 @@ pub(crate) fn query(
     let execute_bytes = HEADER_LEN + 1 + size_of::<i32>(); // Portal name terminator and row limit.
     let sync_bytes = HEADER_LEN;
     let bind_overhead = MAX_PARSE_BIND_MESSAGE_BYTES - value_budget;
-    buffer.reserve(bind_overhead + describe_bytes + execute_bytes + sync_bytes);
+    // Ignore oversized hints and check the actual size during encoding.
+    let size_hint = if params.size_hint <= value_budget {
+        params.size_hint
+    } else {
+        0
+    };
+    buffer.reserve(bind_overhead + size_hint + describe_bytes + execute_bytes + sync_bytes);
 
     let mut parameter = 0;
     frontend::bind(
@@ -974,10 +980,7 @@ mod tests {
         let bind_error = <_ as Encode<(Int4, Int4)>>::with_bindings(&(0, 0), |params| {
             let cases: &[(&[i16], usize)] = &[(&[], 23), (&[1], 25), (&[0, 1], 27)];
             for &(formats, overhead) in cases {
-                let bindings = Bindings {
-                    formats,
-                    values: params.values,
-                };
+                let bindings = Bindings { formats, ..*params };
                 assert_eq!(
                     bind_value_budget(max_bytes - overhead, &bindings).unwrap(),
                     0

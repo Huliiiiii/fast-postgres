@@ -7,6 +7,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::AsyncFnOnce;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Wake, Waker};
 use std::thread;
 use std::time::Duration;
@@ -564,12 +565,13 @@ fn execute_binds_parameter_formats_and_values_in_placeholder_order() {
     impl ParameterType for TextInput {
         const OID: NonZeroU32 = Text::OID;
         const FORMAT: Format = Format::Text;
-        type Value<'a> = TextValue<'a>;
+        type Value<'a> = (TextValue<'a>, &'a AtomicUsize);
 
         fn encode(
-            value: &Self::Value<'_>,
+            (value, encode_count): &Self::Value<'_>,
             buffer: &mut BytesMut,
         ) -> Result<IsNull, Box<dyn std::error::Error + Send + Sync>> {
+            encode_count.fetch_add(1, Ordering::Relaxed);
             match value {
                 TextValue::Text(text) => {
                     buffer.extend_from_slice(text.as_bytes());
@@ -581,26 +583,39 @@ fn execute_binds_parameter_formats_and_values_in_placeholder_order() {
                 }
             }
         }
+
+        fn size_hint((value, _): &Self::Value<'_>) -> usize {
+            match value {
+                TextValue::Text(text) => text.len(),
+                TextValue::NullAfterWrite => usize::MAX,
+            }
+        }
     }
 
     run_with_drivers(async |driver_tx| {
         let (address, listener) = listener();
         let client = async {
             let client = connect(address, &driver_tx).await.unwrap();
+            let encode_count = AtomicUsize::new(0);
+            let text = |value| (TextValue::Text(value), &encode_count);
             client
                 .execute::<(Nullable<TextInput>, Int4, TextInput)>(
                     "SELECT $1, $2, $3",
-                    (Some(TextValue::NullAfterWrite), 42, TextValue::Text("abc")),
+                    (
+                        Some((TextValue::NullAfterWrite, &encode_count)),
+                        42,
+                        text("abc"),
+                    ),
                 )
                 .await
                 .unwrap();
+            assert_eq!(encode_count.load(Ordering::Relaxed), 2);
+
             client
-                .execute::<(TextInput, TextInput)>(
-                    "SELECT $1, $2",
-                    (TextValue::Text("a"), TextValue::Text("bc")),
-                )
+                .execute::<(TextInput, TextInput)>("SELECT $1, $2", (text("a"), text("bc")))
                 .await
                 .unwrap();
+            assert_eq!(encode_count.load(Ordering::Relaxed), 4);
         };
         let server = async {
             let mut peer = Peer::accept(&listener).await;
