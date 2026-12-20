@@ -34,6 +34,7 @@ tokio-util = { version = "0.7.20", default-features = false, features = ["compat
 async-io = "2"
 asyncband = { version = "0.8", features = ["oneshot"] }
 futures-executor = "0.3"
+pastey = "0.2.3"
 smol = "2"
 
 [lints.clippy]

@@ -5,6 +5,8 @@ use std::num::NonZeroU32;
 use bytes::BytesMut;
 use postgres_types::{Format, IsNull, ToSql, Type};
 
+mod array;
+
 mod sealed {
     use std::num::NonZeroU32;
 
@@ -25,11 +27,6 @@ mod sealed {
         }
     }
 
-    pub trait ArrayType: TypeRepr {
-        const ARRAY_TYPE: Type;
-        const ARRAY_OID: NonZeroU32;
-    }
-
     /// The wire encoder uses this interface to encode values with different parameter markers.
     pub trait Bind {
         fn encode(&self, buffer: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Send + Sync>>;
@@ -48,7 +45,8 @@ mod sealed {
     pub trait Sealed {}
 }
 
-use sealed::{ArrayType, Bind};
+use array::ArrayType;
+use sealed::Bind;
 pub(crate) use sealed::{Bindings, Encode, TypeRepr};
 
 /// A marker trait for a PostgreSQL parameter type and its Rust representation.
@@ -88,6 +86,10 @@ impl<T: ArrayType> TypeRepr for Array<T> {
     const OID: NonZeroU32 = T::ARRAY_OID;
     type Input<'a> = &'a [T::Input<'a>];
     type Output = Vec<T::Output>;
+
+    fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, crate::DecodeError> {
+        T::decode_array(index, raw)
+    }
 }
 
 impl<T: ArrayType> ParameterType for Array<T> {
@@ -98,7 +100,7 @@ impl<T: ArrayType> ParameterType for Array<T> {
         value: &Self::Value<'_>,
         buffer: &mut BytesMut,
     ) -> Result<IsNull, Box<dyn Error + Send + Sync>> {
-        value.to_sql(&Self::PG_TYPE, buffer)
+        T::encode_array(value, buffer)
     }
 }
 
@@ -124,8 +126,15 @@ macro_rules! builtin_types {
         }
     };
     (@decode $other:ident) => {};
-    ($test:ident; $($marker:ident => ($pg:ident, $oid:literal, $input:ty, $output:ty),
-        ($array_pg:ident, $array_oid:literal), |$value:pat_param| $size_hint:expr;)+) => {
+    ($(
+        $marker:ident {
+            pg_type: $pg:ident,
+            oid: $oid:literal,
+            input: $input:ty,
+            output: $output:ty,
+            size_hint: |$value:pat_param| $size_hint:expr,
+        }
+    )+) => {
         $(
             #[doc = concat!("PostgreSQL `Type::", stringify!($pg), "` marker.")]
             #[doc = ""]
@@ -139,11 +148,6 @@ macro_rules! builtin_types {
                 type Input<'a> = $input;
                 type Output = $output;
                 builtin_types!(@decode $marker);
-            }
-
-            impl ArrayType for $marker {
-                const ARRAY_TYPE: Type = Type::$array_pg;
-                const ARRAY_OID: NonZeroU32 = NonZeroU32::new($array_oid).unwrap();
             }
 
             impl ParameterType for $marker {
@@ -161,38 +165,108 @@ macro_rules! builtin_types {
                     $size_hint
                 }
             }
-        )+
 
-        #[cfg(test)]
-        #[test]
-        fn $test() {
-            $(
-                assert_builtin_type_mapping::<$marker>();
-                assert_builtin_type_mapping::<Array<$marker>>();
-            )+
-        }
+            #[cfg(test)]
+            pastey::paste! {
+                #[test]
+                fn [<mapping_ $marker:snake>]() {
+                    assert_builtin_type_mapping::<$marker>();
+                    assert_builtin_type_mapping::<Array<$marker>>();
+                }
+            }
+        )+
     };
 }
 
 builtin_types! {
-    builtin_type_mappings_use_consistent_oids_and_compatible_codecs;
-    Bool => (BOOL, 16, bool, bool), (BOOL_ARRAY, 1000), |_| 1;
-    Int2 => (INT2, 21, i16, i16), (INT2_ARRAY, 1005), |_| 2;
-    Int4 => (INT4, 23, i32, i32), (INT4_ARRAY, 1007), |_| 4;
-    Int8 => (INT8, 20, i64, i64), (INT8_ARRAY, 1016), |_| 8;
-    Float4 => (FLOAT4, 700, f32, f32), (FLOAT4_ARRAY, 1021), |_| 4;
-    Float8 => (FLOAT8, 701, f64, f64), (FLOAT8_ARRAY, 1022), |_| 8;
-    Text => (TEXT, 25, &'a str, String), (TEXT_ARRAY, 1009), |value| value.len();
-    Bytea => (BYTEA, 17, &'a [u8], Vec<u8>), (BYTEA_ARRAY, 1001), |value| value.len();
+    Bool {
+        pg_type: BOOL,
+        oid: 16,
+        input: bool,
+        output: bool,
+        size_hint: |_| 1,
+    }
+    Int2 {
+        pg_type: INT2,
+        oid: 21,
+        input: i16,
+        output: i16,
+        size_hint: |_| 2,
+    }
+    Int4 {
+        pg_type: INT4,
+        oid: 23,
+        input: i32,
+        output: i32,
+        size_hint: |_| 4,
+    }
+    Int8 {
+        pg_type: INT8,
+        oid: 20,
+        input: i64,
+        output: i64,
+        size_hint: |_| 8,
+    }
+    Float4 {
+        pg_type: FLOAT4,
+        oid: 700,
+        input: f32,
+        output: f32,
+        size_hint: |_| 4,
+    }
+    Float8 {
+        pg_type: FLOAT8,
+        oid: 701,
+        input: f64,
+        output: f64,
+        size_hint: |_| 8,
+    }
+    Text {
+        pg_type: TEXT,
+        oid: 25,
+        input: &'a str,
+        output: String,
+        size_hint: |value| value.len(),
+    }
+    Bytea {
+        pg_type: BYTEA,
+        oid: 17,
+        input: &'a [u8],
+        output: Vec<u8>,
+        size_hint: |value| value.len(),
+    }
 }
 
 #[cfg(feature = "jiff")]
 builtin_types! {
-    jiff_type_mappings_use_consistent_oids_and_compatible_codecs;
-    Date => (DATE, 1082, jiff::civil::Date, jiff::civil::Date), (DATE_ARRAY, 1182), |_| 4;
-    Time => (TIME, 1083, jiff::civil::Time, jiff::civil::Time), (TIME_ARRAY, 1183), |_| 8;
-    Timestamp => (TIMESTAMP, 1114, jiff::civil::DateTime, jiff::civil::DateTime), (TIMESTAMP_ARRAY, 1115), |_| 8;
-    Timestamptz => (TIMESTAMPTZ, 1184, jiff::Timestamp, jiff::Timestamp), (TIMESTAMPTZ_ARRAY, 1185), |_| 8;
+    Date {
+        pg_type: DATE,
+        oid: 1082,
+        input: jiff::civil::Date,
+        output: jiff::civil::Date,
+        size_hint: |_| 4,
+    }
+    Time {
+        pg_type: TIME,
+        oid: 1083,
+        input: jiff::civil::Time,
+        output: jiff::civil::Time,
+        size_hint: |_| 8,
+    }
+    Timestamp {
+        pg_type: TIMESTAMP,
+        oid: 1114,
+        input: jiff::civil::DateTime,
+        output: jiff::civil::DateTime,
+        size_hint: |_| 8,
+    }
+    Timestamptz {
+        pg_type: TIMESTAMPTZ,
+        oid: 1184,
+        input: jiff::Timestamp,
+        output: jiff::Timestamp,
+        size_hint: |_| 8,
+    }
 }
 
 /// A marker type for an optional value.
@@ -228,11 +302,6 @@ impl<T: TypeRepr> TypeRepr for Nullable<T> {
     fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, crate::DecodeError> {
         raw.map(|bytes| T::decode(index, Some(bytes))).transpose()
     }
-}
-
-impl<T: ArrayType> ArrayType for Nullable<T> {
-    const ARRAY_TYPE: Type = T::ARRAY_TYPE;
-    const ARRAY_OID: NonZeroU32 = T::ARRAY_OID;
 }
 
 struct Binding<'a, 'value, T: ParameterType>(&'a T::Value<'value>);
