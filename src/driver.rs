@@ -1,7 +1,7 @@
 mod blocking;
 mod session;
 
-use std::future::{Future, pending, poll_fn};
+use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -12,7 +12,6 @@ use std::time::Instant;
 use asyncband::mpsc;
 use bytes::Bytes;
 use futures_channel::oneshot;
-use futures_util::future::FutureExt;
 use futures_util::io::{AsyncRead, AsyncWrite};
 
 use crate::client::{NamedStatement, PrepareError, StatementHandle, TransactionError};
@@ -244,6 +243,9 @@ impl SessionDriver {
         F: Future<Output = ()>,
     {
         async move {
+            // Limit the number of I/O events that can delay a queued request.
+            const IO_BUDGET: u8 = 8;
+            let mut io_budget = IO_BUDGET;
             let mut chunk = [0; READ_CHUNK_SIZE];
             let mut read_first = false;
             let mut controls_open = true;
@@ -271,8 +273,8 @@ impl SessionDriver {
                 let can_receive_request = self.session.can_receive_request();
 
                 let event = {
-                    let io_or_abandonment = poll_fn(|cx| {
-                        if self.session.poll_query_abandonment(cx).is_ready() {
+                    let mut poll_io = |cx: &mut Context<'_>, session: &mut Session| {
+                        if session.has_abandoned_query() {
                             return Poll::Ready(DriverEvent::QueryAbandoned);
                         }
 
@@ -285,7 +287,7 @@ impl SessionDriver {
                             }
                         }
 
-                        let poll_result = match self.session.next_write_action() {
+                        let poll_result = match session.next_write_action() {
                             WriteAction::Write(bytes) => Pin::new(&mut io)
                                 .poll_write(cx, bytes)
                                 .map(DriverEvent::Written),
@@ -309,55 +311,57 @@ impl SessionDriver {
                         }
 
                         Poll::Pending
-                    })
-                    .fuse();
-                    let receive_control = async {
-                        if controls_open {
-                            self.control_rx.recv().await.ok()
-                        } else {
-                            pending().await
-                        }
-                    }
-                    .fuse();
-                    let receive_request = async {
-                        if can_receive_request {
-                            self.request_rx.recv().await.ok()
-                        } else {
-                            pending().await
-                        }
-                    }
-                    .fuse();
-                    let reserve_delivery = async {
-                        if let Some(row_events_tx) = delivery.as_ref() {
-                            row_events_tx.reserve().await.ok()
-                        } else {
-                            pending().await
-                        }
-                    }
-                    .fuse();
-                    let cleanup_timer = async {
-                        if let Some(timer) = timer.as_mut().as_pin_mut() {
-                            timer.await;
-                        } else {
-                            pending().await
-                        }
-                    }
-                    .fuse();
-                    futures_util::pin_mut!(
-                        io_or_abandonment,
-                        receive_control,
-                        receive_request,
-                        reserve_delivery,
-                        cleanup_timer
-                    );
+                    };
 
-                    futures_util::select! {
-                        message = receive_control.as_mut() => DriverEvent::Control(message),
-                        request = receive_request.as_mut() => DriverEvent::Request(request),
-                        event = io_or_abandonment.as_mut() => event,
-                        permit = reserve_delivery.as_mut() => DriverEvent::DeliveryReady(permit),
-                        () = cleanup_timer.as_mut() => DriverEvent::CleanupTimedOut,
-                    }
+                    let mut receive_control = pin!(controls_open.then(|| self.control_rx.recv()));
+                    let mut receive_request =
+                        pin!(can_receive_request.then(|| self.request_rx.recv()));
+                    let mut reserve_delivery =
+                        pin!(delivery.as_ref().map(mpsc::BoundedSender::reserve));
+
+                    poll_fn(|cx| {
+                        if let Some(timer) = timer.as_mut().as_pin_mut()
+                            && timer.poll(cx).is_ready()
+                        {
+                            return Poll::Ready(DriverEvent::CleanupTimedOut);
+                        }
+
+                        if let Some(reserve) = reserve_delivery.as_mut().as_pin_mut()
+                            && let Poll::Ready(permit) = reserve.poll(cx)
+                        {
+                            return Poll::Ready(DriverEvent::DeliveryReady(permit.ok()));
+                        }
+
+                        let io_first = io_budget > 0;
+                        if io_first && let Poll::Ready(event) = poll_io(cx, &mut self.session) {
+                            io_budget -= 1;
+                            return Poll::Ready(event);
+                        }
+
+                        io_budget = IO_BUDGET;
+                        if let Some(control) = receive_control.as_mut().as_pin_mut()
+                            && let Poll::Ready(message) = control.poll(cx)
+                        {
+                            return Poll::Ready(DriverEvent::Control(message.ok()));
+                        }
+
+                        if let Some(request) = receive_request.as_mut().as_pin_mut()
+                            && let Poll::Ready(request) = request.poll(cx)
+                        {
+                            return Poll::Ready(DriverEvent::Request(request.ok()));
+                        }
+
+                        if !io_first && let Poll::Ready(event) = poll_io(cx, &mut self.session) {
+                            io_budget -= 1;
+                            return Poll::Ready(event);
+                        }
+
+                        // The caller may have dropped the query while we were polling.
+                        self.session
+                            .poll_query_abandonment(cx)
+                            .map(|()| DriverEvent::QueryAbandoned)
+                    })
+                    .await
                 };
 
                 match event {
@@ -442,6 +446,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
+    use std::future::pending;
     use std::num::NonZeroU32;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
@@ -662,6 +667,76 @@ mod tests {
                 .unwrap();
             assert_eq!(source.kind(), expected);
         }
+    }
+
+    #[test]
+    fn a_queued_request_is_written_while_notices_keep_arriving() {
+        #[derive(Default)]
+        struct NoticeStream {
+            remaining: Option<usize>,
+            wrote: bool,
+        }
+
+        impl AsyncRead for NoticeStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buffer: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                let Some(remaining) = self.remaining else {
+                    // Only the request can wake the idle driver.
+                    self.remaining = Some(16);
+                    return Poll::Pending;
+                };
+                if remaining == 0 {
+                    return Poll::Pending;
+                }
+
+                self.remaining = Some(remaining - 1);
+                let notice = b"N\0\0\0\x1aSNOTICE\0C00000\0Mtest\0\0";
+                buffer[..notice.len()].copy_from_slice(notice);
+                Poll::Ready(Ok(notice.len()))
+            }
+        }
+
+        impl AsyncWrite for NoticeStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                assert_ne!(self.remaining, Some(0));
+                self.wrote = true;
+                Poll::Ready(Ok(bytes.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (handle, lease, mut driver) = SessionDriver::new();
+        let client = Client::new(handle, lease);
+        let notified = Arc::new(Notified::default());
+        let waker = Waker::from(Arc::clone(&notified));
+        let mut cx = Context::from_waker(&waker);
+        let mut io = NoticeStream::default();
+        {
+            let mut run = pin!(driver.run(&mut io, |_| pending()));
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+            assert!(!notified.0.load(Ordering::Relaxed));
+
+            let mut execute = pin!(client.execute::<()>("SELECT 1", ()));
+            let mut client_cx = Context::from_waker(Waker::noop());
+            assert!(execute.as_mut().poll(&mut client_cx).is_pending());
+            assert!(notified.0.load(Ordering::Relaxed));
+            assert!(run.poll(&mut cx).is_pending());
+        }
+        assert!(io.wrote);
     }
 
     #[test]

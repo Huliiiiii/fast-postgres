@@ -13,6 +13,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use asyncband::mpsc;
+use futures_channel::oneshot;
 use postgres_protocol::message::backend::{
     DATA_ROW_TAG, NOTICE_RESPONSE_TAG, NOTIFICATION_RESPONSE_TAG, PARAMETER_DESCRIPTION_TAG,
     PARAMETER_STATUS_TAG, READY_FOR_QUERY_TAG,
@@ -134,23 +135,31 @@ impl Session {
         self.backend_receiver.discard_delivery();
     }
 
-    pub(super) fn poll_query_abandonment(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    fn query_completion_sender(
+        &mut self,
+    ) -> Option<&mut oneshot::Sender<Result<Option<u64>, RequestError>>> {
         if self.cleanup_deadline.is_some() {
-            return Poll::Pending;
+            return None;
         }
 
-        match self.flights.front_mut() {
-            Some(Flight {
-                kind:
-                    InFlight::Query {
-                        completion_tx,
-                        abandon_deadline: None,
-                        ..
-                    },
+        match &mut self.flights.front_mut()?.kind {
+            InFlight::Query {
+                completion_tx,
+                abandon_deadline: None,
                 ..
-            }) => completion_tx.poll_canceled(cx),
-            _ => Poll::Pending,
+            } => Some(completion_tx),
+            _ => None,
         }
+    }
+
+    pub(super) fn has_abandoned_query(&mut self) -> bool {
+        self.query_completion_sender()
+            .is_some_and(|sender| sender.is_canceled())
+    }
+
+    pub(super) fn poll_query_abandonment(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.query_completion_sender()
+            .map_or(Poll::Pending, |sender| sender.poll_canceled(cx))
     }
 
     pub(super) fn next_write_action(&self) -> WriteAction<'_> {
