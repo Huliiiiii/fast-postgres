@@ -1,4 +1,3 @@
-use std::fmt::{self, Write};
 use std::time::Instant;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -15,21 +14,43 @@ const BEGIN_MESSAGE: &[u8] = b"Q\0\0\0\x0aBEGIN\0";
 const COMMIT_MESSAGE: &[u8] = b"Q\0\0\0\x0bCOMMIT\0";
 const ROLLBACK_MESSAGE: &[u8] = b"Q\0\0\0\x0dROLLBACK\0";
 
-fn savepoint_message(sql: fmt::Arguments<'_>) -> Bytes {
-    const MAX_ID_LEN: usize = u64::MAX.ilog10() as usize + 1;
-    const MAX_SQL_LEN: usize =
-        "ROLLBACK TO SAVEPOINT fp_; RELEASE SAVEPOINT fp_".len() + 2 * MAX_ID_LEN;
+enum SavepointCommand {
+    Create,
+    Release,
+    RollbackAndRelease,
+}
 
-    let mut buffer = BytesMut::with_capacity(HEADER_LEN + MAX_SQL_LEN + 1);
-    buffer.put_u8(b'Q');
-    buffer.put_i32(0);
-    buffer
-        .write_fmt(sql)
-        .expect("formatting a savepoint command into bytes");
-    buffer.put_u8(0);
-    let len = i32::try_from(buffer.len() - 1).expect("savepoint command length fits in i32");
-    buffer[1..HEADER_LEN].copy_from_slice(&len.to_be_bytes());
-    buffer.freeze()
+impl SavepointCommand {
+    fn message(self, id: u64) -> Bytes {
+        let (prefix, suffix) = match self {
+            Self::Create => ("SAVEPOINT fp_", None),
+            Self::Release => ("RELEASE SAVEPOINT fp_", None),
+            Self::RollbackAndRelease => {
+                ("ROLLBACK TO SAVEPOINT fp_", Some("; RELEASE SAVEPOINT fp_"))
+            }
+        };
+
+        let mut digits = itoa::Buffer::new();
+        let id = digits.format(id).as_bytes();
+        let sql_len = prefix.len() + id.len() + suffix.map_or(0, |s| s.len() + id.len());
+        let frame_len = HEADER_LEN + sql_len + 1;
+        let len = i32::try_from(frame_len - 1)
+            .expect("the savepoint command and its length field fit in i32");
+
+        let mut buffer = BytesMut::with_capacity(frame_len);
+        buffer.put_u8(b'Q');
+        buffer.put_i32(len);
+        buffer.put_slice(prefix.as_bytes());
+        buffer.put_slice(id);
+
+        if let Some(suffix) = suffix {
+            buffer.put_slice(suffix.as_bytes());
+            buffer.put_slice(id);
+        }
+
+        buffer.put_u8(0);
+        buffer.freeze()
+    }
 }
 
 /// An open driver-managed transaction or savepoint.
@@ -81,7 +102,7 @@ impl TransactionState {
             }
             Ok(Bytes::from_static(BEGIN_MESSAGE))
         } else {
-            Ok(savepoint_message(format_args!("SAVEPOINT fp_{id}")))
+            Ok(SavepointCommand::Create.message(id))
         }
     }
 
@@ -94,14 +115,10 @@ impl TransactionState {
             FinishCommand::Commit => Bytes::from_static(COMMIT_MESSAGE),
             FinishCommand::Rollback => Bytes::from_static(ROLLBACK_MESSAGE),
             FinishCommand::ReleaseSavepoint => {
-                let id = self.scopes[index].id;
-                savepoint_message(format_args!("RELEASE SAVEPOINT fp_{id}"))
+                SavepointCommand::Release.message(self.scopes[index].id)
             }
             FinishCommand::RollbackAndReleaseSavepoint => {
-                let id = self.scopes[index].id;
-                savepoint_message(format_args!(
-                    "ROLLBACK TO SAVEPOINT fp_{id}; RELEASE SAVEPOINT fp_{id}"
-                ))
+                SavepointCommand::RollbackAndRelease.message(self.scopes[index].id)
             }
         }
     }

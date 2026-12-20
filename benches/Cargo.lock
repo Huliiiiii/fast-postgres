@@ -526,6 +526,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-util",
+ "itoa",
  "jiff",
  "postgres-protocol",
  "postgres-types",

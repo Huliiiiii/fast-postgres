@@ -38,7 +38,13 @@ pub(crate) struct NamedStatement {
 
 impl NamedStatement {
     pub(super) fn new(handle: &DriverHandle, lease_generation: u64) -> Self {
-        let name = format!("fast_postgres_{}", handle.next_id());
+        const PREFIX: &str = "fast_postgres_";
+        let mut digits = itoa::Buffer::new();
+        let id = digits.format(handle.next_id());
+        let mut name = String::with_capacity(PREFIX.len() + id.len());
+        name.push_str(PREFIX);
+        name.push_str(id);
+
         Self {
             control_tx: handle.control_tx.clone(),
             connection_identity: Arc::clone(&handle.connection_state),
