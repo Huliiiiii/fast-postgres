@@ -577,10 +577,32 @@ impl<'a> RowDescription<'a> {
         Ok(Self { count, data })
     }
 
+    fn read_column_name(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let Some((prefix, tail)) = data.split_first_chunk::<16>() else {
+            return read_cstr(data);
+        };
+
+        // Compare the whole prefix so the compiler can vectorize the NUL search.
+        let mut mask = 0_u16;
+        for (index, &byte) in prefix.iter().enumerate() {
+            mask |= u16::from(byte == 0) << index;
+        }
+
+        let end = if mask != 0 {
+            mask.trailing_zeros() as usize
+        } else {
+            prefix.len() + tail.iter().position(|&byte| byte == 0)?
+        };
+
+        let name = &data[..end];
+        *data = &data[end + 1..];
+        Some(name)
+    }
+
     fn visit(self, mut visit: impl FnMut(&str, u32, i16)) -> Result<(), ProtocolError> {
         let Self { count, mut data } = self;
         for _ in 0..count {
-            let name = read_cstr(&mut data).ok_or(ProtocolError::new(
+            let name = Self::read_column_name(&mut data).ok_or(ProtocolError::new(
                 "unterminated RowDescription column name",
             ))?;
             let name = str::from_utf8(name).map_err(|source| {
