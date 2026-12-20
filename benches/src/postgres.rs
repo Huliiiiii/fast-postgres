@@ -422,6 +422,10 @@ fn bench_postgres(criterion: &mut Criterion) {
     if server_metadata {
         runtime.block_on(async {
             let client = database.connect_tokio().await.unwrap();
+            client
+                .batch_execute(fixtures::FORCE_GENERIC_PLAN)
+                .await
+                .unwrap();
             let rows = client
                 .query(
                     "SELECT name, setting FROM pg_settings WHERE name IN (

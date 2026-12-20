@@ -8,6 +8,8 @@ use crate::reads::{CatalogNarrowRow, CatalogWideRow, RentalHistoryRow, WideTextR
 const FILM_COUNT: i32 = 1_000;
 const WIDE_TEXT_BYTES: usize = 4_096;
 
+pub(super) const FORCE_GENERIC_PLAN: &str = "SET plan_cache_mode = force_generic_plan";
+
 pub(super) fn rental_history_fixture() -> &'static [&'static str] {
     &[
         "CREATE TEMP TABLE bench_pagila_film (film_id integer PRIMARY KEY, title text NOT NULL)",
@@ -37,6 +39,7 @@ pub(super) fn rental_history_fixture() -> &'static [&'static str] {
          WHERE i.store_id = 1",
         "CREATE INDEX ON pg_temp.bench_pagila_rental_history (rental_id)",
         "ANALYZE pg_temp.bench_pagila_rental_history",
+        FORCE_GENERIC_PLAN,
     ]
 }
 
@@ -87,6 +90,7 @@ pub(super) fn catalog_fixture() -> &'static [&'static str] {
                 film_id % 3 <> 1
          FROM generate_series(1, 1000) AS films(film_id)",
         "ANALYZE pg_temp.bench_pagila_catalog",
+        FORCE_GENERIC_PLAN,
     ]
 }
 
@@ -172,6 +176,7 @@ pub(super) fn wide_text_fixture() -> &'static [&'static str] {
                 4096)
          FROM generate_series(1, 1000) AS films(film_id)",
         "ANALYZE pg_temp.bench_pagila_wide_text",
+        FORCE_GENERIC_PLAN,
     ]
 }
 
