@@ -6,6 +6,7 @@ use asyncband::mpsc;
 use crate::driver::{ConnectionState, ControlMessage, DriverHandle};
 use crate::error::{RequestError, SubmitError};
 use crate::params::ParameterTypes;
+use crate::wire::ColumnMeta;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PrepareError {
@@ -59,17 +60,23 @@ impl NamedStatement {
 }
 
 /// A named statement that PostgreSQL has acknowledged with `ParseComplete`.
-pub(crate) struct ParsedStatement(NamedStatement);
+pub(crate) struct ParsedStatement {
+    named: NamedStatement,
+    pub(crate) prepared_columns: Option<Arc<[ColumnMeta]>>,
+}
 
 impl ParsedStatement {
     pub(crate) fn new(named: NamedStatement) -> Self {
-        Self(named)
+        Self {
+            named,
+            prepared_columns: None,
+        }
     }
 }
 
 impl Drop for ParsedStatement {
     fn drop(&mut self) {
-        let named = &mut self.0;
+        let named = &mut self.named;
         let _ = named.control_tx.send(ControlMessage::CloseStatement {
             lease_generation: named.lease_generation,
             name: std::mem::take(&mut named.name),
@@ -86,12 +93,15 @@ impl StatementHandle {
     }
 
     pub(super) fn name(&self) -> &str {
-        let ParsedStatement(named) = self.0.as_ref();
-        named.name()
+        self.0.named.name()
+    }
+
+    pub(crate) fn prepared_columns(&self) -> Option<&Arc<[ColumnMeta]>> {
+        self.0.prepared_columns.as_ref()
     }
 
     pub(super) fn belongs_to(&self, handle: &DriverHandle, lease_generation: u64) -> bool {
-        let ParsedStatement(named) = self.0.as_ref();
+        let named = &self.0.named;
         named.lease_generation == lease_generation
             && Arc::ptr_eq(&named.connection_identity, &handle.connection_state)
     }

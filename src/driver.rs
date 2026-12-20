@@ -29,8 +29,24 @@ const MAX_QUEUED: usize = 32;
 /// Maximum number of bytes per socket read.
 const READ_CHUNK_SIZE: usize = 32 * 1024;
 
+pub(crate) enum RowColumns {
+    Portal(Box<[ColumnMeta]>),
+    Prepared(Arc<[ColumnMeta]>),
+}
+
+impl std::ops::Deref for RowColumns {
+    type Target = [ColumnMeta];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Portal(columns) => columns,
+            Self::Prepared(columns) => columns,
+        }
+    }
+}
+
 pub(crate) enum RowStreamEvent {
-    RowDescription(Box<[ColumnMeta]>),
+    Columns(RowColumns),
     NoData,
     Rows(RowFrames),
 }

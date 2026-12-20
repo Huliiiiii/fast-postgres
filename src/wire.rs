@@ -642,6 +642,19 @@ impl<'a> RowDescription<'a> {
         })?;
         Ok(columns.into_boxed_slice())
     }
+
+    pub(crate) fn prepared_columns(self) -> Result<Option<Arc<[ColumnMeta]>>, ProtocolError> {
+        let mut columns = self.collect_columns()?;
+        if columns.is_empty() {
+            return Ok(None);
+        }
+
+        // Describe Statement reports text format because Bind has yet to request binary results.
+        for column in &mut columns {
+            column.format = BINARY_RESULT_FORMAT;
+        }
+        Ok(Some(columns.into()))
+    }
 }
 
 pub(crate) fn parse_error(mut data: &[u8]) -> Result<(DatabaseError, bool), ProtocolError> {

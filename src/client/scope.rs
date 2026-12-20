@@ -26,6 +26,15 @@ impl QueryStatement<'_> {
         Ok(())
     }
 
+    fn portal_description(&self) -> PortalDescription {
+        match self {
+            Self::Prepared(statement) if statement.prepared_columns().is_some() => {
+                PortalDescription::Omit
+            }
+            _ => PortalDescription::Include,
+        }
+    }
+
     fn encode<P: ParameterTypes>(
         &self,
         values: &P::Values<'_>,
@@ -157,7 +166,7 @@ impl<'a> RequestScope<'a> {
             query.validate(self.handle, self.lease)?;
             let slot = self.reserve_slot().await?;
             let (bytes, named_statement) =
-                query.encode::<P>(&values, PortalDescription::Include)?;
+                query.encode::<P>(&values, query.portal_description())?;
 
             let (row_events_tx, row_events_rx) = mpsc::bounded(RESULT_QUEUE_CAPACITY);
             let completion_recv = self.enqueue(

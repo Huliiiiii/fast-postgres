@@ -1,7 +1,10 @@
+use std::sync::Arc;
+
 use futures_channel::oneshot;
 
 use crate::client::{NamedStatement, ParsedStatement, PrepareError, StatementHandle};
 use crate::error::{ProtocolError, RequestError, SessionEnd};
+use crate::wire::ColumnMeta;
 
 use super::receive::BackendReceiver;
 
@@ -29,7 +32,7 @@ pub(super) enum PrepareMessage<'a> {
         length: usize,
         operation: Option<&'static str>,
     },
-    RowDescription,
+    RowDescription(Option<Arc<[ColumnMeta]>>),
     NoData,
 }
 
@@ -38,7 +41,7 @@ impl PrepareMessage<'_> {
         match self {
             Self::ParseComplete => "ParseComplete",
             Self::ParameterDescription { .. } => "ParameterDescription",
-            Self::RowDescription => "RowDescription",
+            Self::RowDescription(_) => "RowDescription",
             Self::NoData => "NoData",
         }
     }
@@ -78,6 +81,7 @@ impl PrepareResponse {
     }
 
     pub(super) fn handle(&mut self, message: PrepareMessage<'_>) -> Result<(), SessionEnd> {
+        let name = message.name();
         match message {
             PrepareMessage::ParseComplete
                 if let Self::AwaitingParseComplete {
@@ -107,16 +111,32 @@ impl PrepareResponse {
                     .map(|actual| ParameterMismatch { expected, actual });
                 *description = PrepareDescription::AwaitingResultDescription(mismatch);
             }
-            PrepareMessage::RowDescription | PrepareMessage::NoData
-                if let Self::Parsed { description, .. } = self
-                    && let PrepareDescription::AwaitingResultDescription(mismatch) =
-                        description =>
-            {
-                *description = PrepareDescription::DescriptionReceived(mismatch.take());
+            PrepareMessage::RowDescription(columns) => {
+                self.receive_result_description(name, columns)?;
             }
-            message => return Err(self.unexpected_message(message.name())),
+            PrepareMessage::NoData => self.receive_result_description(name, None)?,
+            _ => return Err(self.unexpected_message(name)),
         }
         Ok(())
+    }
+
+    fn receive_result_description(
+        &mut self,
+        name: &str,
+        columns: Option<Arc<[ColumnMeta]>>,
+    ) -> Result<(), SessionEnd> {
+        if let Self::Parsed {
+            statement,
+            description,
+        } = self
+            && let PrepareDescription::AwaitingResultDescription(mismatch) = description
+        {
+            statement.prepared_columns = columns;
+            *description = PrepareDescription::DescriptionReceived(mismatch.take());
+            Ok(())
+        } else {
+            Err(self.unexpected_message(name))
+        }
     }
 
     /// Reports the result at ReadyForQuery and transfers the parsed statement on success.

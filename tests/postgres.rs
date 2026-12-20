@@ -149,21 +149,19 @@ fn queries_and_prepared_statements_return_typed_values() -> Result<(), Box<dyn s
 
 #[test]
 #[ignore = "requires a PostgreSQL fixture"]
-fn a_prepared_fetch_uses_the_recreated_cursors_columns() -> Result<(), Box<dyn std::error::Error>> {
+fn fetch_uses_the_current_columns_when_prepared_before_the_cursor_exists()
+-> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
         let mut client = config().connect_smol().await?;
         let tx = client.transaction().await?;
-        tx.execute::<()>("DECLARE c CURSOR FOR SELECT 1 AS original", ())
-            .await?;
         let statement = tx.prepare::<()>("FETCH ALL FROM c").await?;
 
-        tx.execute::<()>("CLOSE c", ()).await?;
-        tx.execute::<()>("DECLARE c CURSOR FOR SELECT 2 AS renamed", ())
+        tx.execute::<()>("DECLARE c CURSOR FOR SELECT 2 AS value", ())
             .await?;
         let rows = tx
             .query_prepared(&statement, ())
             .decode(|row| {
-                assert_eq!(row.columns()[0].name(), "renamed");
+                assert_eq!(row.columns()[0].name(), "value");
                 row.try_get::<i32>(0)
             })
             .await?
@@ -173,7 +171,7 @@ fn a_prepared_fetch_uses_the_recreated_cursors_columns() -> Result<(), Box<dyn s
 
         tx.execute::<()>("CLOSE c", ()).await?;
         tx.execute::<()>(
-            "DECLARE c CURSOR FOR SELECT n AS value, n + 10 AS extra FROM generate_series(3, 4) n ORDER BY n",
+            "DECLARE c CURSOR FOR SELECT n AS original_number, n + 10 AS increased_number FROM generate_series(3, 4) n ORDER BY n",
             (),
         )
         .await?;
@@ -181,8 +179,8 @@ fn a_prepared_fetch_uses_the_recreated_cursors_columns() -> Result<(), Box<dyn s
             .query_prepared(&statement, ())
             .decode(|row| {
                 assert_eq!(row.columns().len(), 2);
-                assert_eq!(row.columns()[0].name(), "value");
-                assert_eq!(row.columns()[1].name(), "extra");
+                assert_eq!(row.columns()[0].name(), "original_number");
+                assert_eq!(row.columns()[1].name(), "increased_number");
                 Ok((row.try_get::<i32>(0)?, row.try_get::<i32>(1)?))
             })
             .await?

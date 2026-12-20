@@ -300,10 +300,8 @@ fn a_blocking_prepared_query_reports_a_server_error_after_decoding_a_row() {
                 peer.send(b'Z', b"I").await;
 
                 peer.read(b'B').await;
-                assert_eq!(peer.read(b'D').await.as_slice(), b"P\0");
                 peer.execute_and_sync().await;
                 peer.send(b'2', b"").await;
-                peer.describe_value(Type::INT4, 4, 1).await;
                 peer.send(b'D', &int4_row(12)).await;
                 first_row_decoded_rx.await.unwrap();
                 peer.send(b'E', b"SERROR\0C22012\0Mdivision by zero\0\0")
@@ -1403,8 +1401,8 @@ fn a_later_query_can_read_a_large_row_and_discard_the_rest_while_an_earlier_resu
 }
 
 #[test]
-fn prepared_queries_describe_each_portal_before_decoding_rows() {
-    const QUERY: &str = "SELECT length($1) AS value";
+fn prepared_statements_reuse_returning_columns_for_binary_rows() {
+    const QUERY: &str = "UPDATE items SET name = $1 RETURNING length(name) AS value";
 
     run_with_drivers(async |driver_tx| {
         let (address, listener) = listener();
@@ -1414,7 +1412,10 @@ fn prepared_queries_describe_each_portal_before_decoding_rows() {
             for (parameter, expected) in [("foo", 3), ("quux", 4)] {
                 let mut rows = client
                     .query_prepared(&statement, (parameter,))
-                    .decode(|row| row.try_get::<i32>(0))
+                    .decode(|row| {
+                        assert_eq!(row.columns()[0].name(), "value");
+                        row.try_get::<i32>(0)
+                    })
                     .await
                     .unwrap();
                 assert_eq!(rows.next().await.unwrap().unwrap(), expected);
@@ -1425,7 +1426,9 @@ fn prepared_queries_describe_each_portal_before_decoding_rows() {
         let server = async {
             let mut peer = Peer::accept(&listener).await;
             let name = peer
-                .prepare(b"SELECT length($1) AS value\0\0\x01\0\0\0\x19")
+                .prepare(
+                    b"UPDATE items SET name = $1 RETURNING length(name) AS value\0\0\x01\0\0\0\x19",
+                )
                 .await;
             peer.send(b'1', b"").await;
             peer.send(b't', b"\0\x01\0\0\0\x19").await;
@@ -1436,18 +1439,115 @@ fn prepared_queries_describe_each_portal_before_decoding_rows() {
                 let bind = peer.read(b'B').await;
                 assert!(bind.strip_prefix(b"\0").unwrap().starts_with(&name));
                 assert!(bind.ends_with(b"\0\x01\0\x01"));
-                assert_eq!(peer.read(b'D').await.as_slice(), b"P\0");
                 peer.execute_and_sync().await;
                 peer.send(b'2', b"").await;
-                peer.describe_value(Type::INT4, 4, 1).await;
                 peer.send(b'D', &int4_row(expected)).await;
-                peer.command(b"SELECT 1\0", b"I").await;
+                peer.command(b"UPDATE 1\0", b"I").await;
             }
         };
 
         futures_util::join!(client, server);
     })
-    .expect("prepared queries must describe each portal and decode its rows");
+    .expect("each execution should decode binary rows using the prepared RETURNING columns");
+}
+
+#[test]
+fn prepared_selects_check_column_types_after_bind_even_without_rows() {
+    run_with_drivers(async |driver_tx| {
+        let (address, listener) = listener();
+        let client = async {
+            let client = connect(address, &driver_tx).await.unwrap();
+            let statement = client
+                .prepare::<()>("SELECT 1 AS value WHERE false")
+                .await
+                .unwrap();
+            let mut rows = client
+                .query_prepared(&statement, ())
+                .decode_as::<(Text,)>()
+                .await
+                .unwrap();
+            assert!(matches!(
+                rows.next().await,
+                Some(Err(QueryError::Request(RequestError::Database(error)))) if error.code() == "57014"
+            ));
+
+            let mut rows = client
+                .query_prepared(&statement, ())
+                .decode_as::<(Text,)>()
+                .await
+                .unwrap();
+            assert!(matches!(
+                rows.next().await,
+                Some(Err(QueryError::Decode(error)))
+                    if error.kind() == DecodeErrorKind::TypeMismatch && error.column_index() == Some(0)
+            ));
+            assert_eq!(rows.discard().await.unwrap(), Some(0));
+        };
+
+        let server = async {
+            let mut peer = Peer::accept(&listener).await;
+            peer.prepare(b"SELECT 1 AS value WHERE false\0\0\0").await;
+            peer.send(b'1', b"").await;
+            peer.send(b't', b"\0\0").await;
+            peer.describe_value(Type::INT4, 4, 0).await;
+            peer.send(b'Z', b"I").await;
+
+            peer.read(b'B').await;
+            peer.execute_and_sync().await;
+            peer.send(b'E', b"SERROR\0C57014\0Mquery canceled\0\0").await;
+            peer.send(b'Z', b"I").await;
+
+            peer.read(b'B').await;
+            peer.execute_and_sync().await;
+            peer.send(b'2', b"").await;
+            peer.command(b"SELECT 0\0", b"I").await;
+        };
+
+        futures_util::join!(client, server);
+    })
+    .expect("only a successful Bind should trigger validation of prepared columns");
+}
+
+#[test]
+fn prepared_selects_describe_the_portal_when_prepare_returns_no_columns() {
+    for (tag, body) in [(b'n', b"".as_slice()), (b'T', b"\0\0".as_slice())] {
+        run_with_drivers(async |driver_tx| {
+            let (address, listener) = listener();
+            let client = async {
+                let client = connect(address, &driver_tx).await.unwrap();
+                let statement = client.prepare::<()>("SELECT 1 AS value").await.unwrap();
+                let mut rows = client
+                    .query_prepared(&statement, ())
+                    .decode_as::<(Int4,)>()
+                    .await
+                    .unwrap();
+                assert_eq!(rows.next().await.unwrap().unwrap(), (1,));
+                assert!(rows.next().await.is_none());
+            };
+
+            let server = async {
+                let mut peer = Peer::accept(&listener).await;
+                peer.prepare(b"SELECT 1 AS value\0\0\0").await;
+                peer.send(b'1', b"").await;
+                peer.send(b't', b"\0\0").await;
+                peer.send(tag, body).await;
+                peer.send(b'Z', b"I").await;
+
+                peer.read(b'B').await;
+                assert_eq!(peer.read(b'D').await.as_slice(), b"P\0");
+                peer.execute_and_sync().await;
+                peer.send(b'2', b"").await;
+                peer.describe_value(Type::INT4, 4, 1).await;
+                peer.send(b'D', &int4_row(1)).await;
+                peer.command(b"SELECT 1\0", b"I").await;
+            };
+
+            futures_util::join!(client, server);
+        })
+        .expect(
+            "a SELECT without prepared columns should decode rows using the portal description",
+        );
+    }
 }
 
 #[test]

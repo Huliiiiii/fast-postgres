@@ -7,9 +7,9 @@ use asyncband::mpsc;
 use futures_channel::oneshot;
 use futures_util::Stream;
 
-use crate::driver::RowStreamEvent;
+use crate::driver::{RowColumns, RowStreamEvent};
 use crate::error::{ProtocolError, RequestError, SubmitError};
-use crate::wire::{ColumnMeta, Row, RowFrames, check_compatibility};
+use crate::wire::{Row, RowFrames, check_compatibility};
 use crate::{DecodeError, RowTypes};
 
 #[derive(Debug, thiserror::Error)]
@@ -55,7 +55,7 @@ pub struct Rows<'a, F> {
     scope: PhantomData<&'a ()>,
     stream: RowStream,
     completion: Completion,
-    columns: Option<Box<[ColumnMeta]>>,
+    columns: Option<RowColumns>,
     values: Vec<Option<Range<usize>>>,
     decoder: F,
 }
@@ -147,7 +147,7 @@ impl<'a, F> Rows<'a, F> {
                 break;
             };
             let columns = match event {
-                RowStreamEvent::RowDescription(columns) => Some(columns),
+                RowStreamEvent::Columns(columns) => Some(columns),
                 RowStreamEvent::NoData => None,
                 RowStreamEvent::Rows(incoming) => {
                     *batch = Some(incoming);

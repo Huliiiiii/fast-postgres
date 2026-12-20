@@ -312,7 +312,7 @@ impl Session {
                 completion_tx,
             } => {
                 let flight = Flight::new(InFlight::Query {
-                    _named_statement: named_statement,
+                    named_statement,
                     row_events_tx,
                     completion_tx,
                     abandon_deadline: None,

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use asyncband::mpsc;
@@ -7,7 +8,7 @@ use postgres_protocol::message::backend::{
 };
 
 use crate::client::{PrepareError, StatementHandle, TransactionError};
-use crate::driver::{LeaseReturnCallback, RowStreamEvent, TransactionFinishRequest};
+use crate::driver::{LeaseReturnCallback, RowColumns, RowStreamEvent, TransactionFinishRequest};
 use crate::error::{DatabaseError, DispatchFailure, ProtocolError, RequestError, SessionEnd};
 use crate::wire::{BackendMessage, CommandTag};
 
@@ -30,7 +31,7 @@ pub(super) enum FinishCommand {
 pub(super) enum InFlight {
     Query {
         /// A handle that keeps the named statement alive until the query finishes.
-        _named_statement: Option<StatementHandle>,
+        named_statement: Option<StatementHandle>,
         row_events_tx: Option<mpsc::BoundedSender<RowStreamEvent>>,
         completion_tx: oneshot::Sender<Result<Option<u64>, RequestError>>,
         /// Deadline for draining the response after the caller stops waiting. On timeout, the driver closes the connection.
@@ -147,13 +148,13 @@ impl Flight {
                 let decode_error = |source| SessionEnd::decode_message(operation, source);
                 match &mut self.kind {
                     InFlight::Prepare { response, .. } => {
-                        description.validate().map_err(decode_error)?;
-                        response.handle(PrepareMessage::RowDescription)?;
+                        let columns = description.prepared_columns().map_err(decode_error)?;
+                        response.handle(PrepareMessage::RowDescription(columns))?;
                     }
                     kind @ InFlight::Query { .. } => {
                         if kind.active_row_sender().is_some() {
                             let columns = description.collect_columns().map_err(decode_error)?;
-                            return Ok(Some(RowStreamEvent::RowDescription(columns)));
+                            return Ok(Some(RowStreamEvent::Columns(RowColumns::Portal(columns))));
                         }
                         description.validate().map_err(decode_error)?;
                     }
@@ -192,7 +193,18 @@ impl Flight {
                 kind => return Err(kind.unexpected_message(&message.name())),
             },
             BackendMessage::Other(BIND_COMPLETE_TAG)
-                if matches!(self.kind, InFlight::Query { .. }) => {}
+                if let InFlight::Query {
+                    named_statement, ..
+                } = &self.kind =>
+            {
+                if let Some(statement) = named_statement
+                    && let Some(columns) = statement.prepared_columns()
+                    && self.kind.active_row_sender().is_some()
+                {
+                    let columns = RowColumns::Prepared(Arc::clone(columns));
+                    return Ok(Some(RowStreamEvent::Columns(columns)));
+                }
+            }
             BackendMessage::Other(CLOSE_COMPLETE_TAG) if matches!(self.kind, InFlight::Close) => {}
             message => return Err(self.kind.unexpected_message(&message.name())),
         }
