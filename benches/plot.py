@@ -63,8 +63,9 @@ FIGURE_LINK = r"^!\[[^\n]*\]\((?P<chart>[^\n()]+\.png)\)"
 MIN_ROUNDS = 6
 
 
-def workload_titles(readme):
+def readme_cases(readme):
     titles = {}
+    cases = set()
     headings_and_figures = rf"^### (?P<title>.+)$|{FIGURE_LINK}"
     for match in re.finditer(headings_and_figures, readme, re.MULTILINE):
         if match["title"]:
@@ -74,11 +75,12 @@ def workload_titles(readme):
         chart = Path(match["chart"])
         if chart.parent != Path("plots"):
             continue
-        workload, _, _ = chart.stem.rsplit("-", 2)
+        workload, count, _ = chart.stem.rsplit("-", 2)
         workload = workload.replace("-", "_")
+        cases.add(f"{workload}/{count}")
         if titles.setdefault(workload, title) != title:
             raise ValueError(f"{workload} charts appear under different README workload headings")
-    return titles
+    return titles, cases
 
 
 def case_title(case, titles):
@@ -373,11 +375,12 @@ def main():
     except re.error as error:
         parser.error(f"invalid --case regex: {error}")
 
-    titles = workload_titles(README.read_text())
+    titles, published_cases = readme_cases(README.read_text())
 
     def selected(case, transport, driver):
         return (
             case.split("/", 1)[0] in titles
+            and (not args.readme or case in published_cases)
             and driver not in RETIRED_DRIVERS
             and (not args.transport or transport == args.transport)
             and (not args.runtime or driver in RUNTIME_DRIVERS[args.runtime])

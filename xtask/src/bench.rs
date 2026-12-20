@@ -62,7 +62,7 @@ pub(super) struct Args {
     /// Absolute path to the PostgreSQL Unix socket file.
     #[arg(long)]
     socket: Option<String>,
-    /// Match a workload/row-count regex against the entire case name.
+    /// Match a regex against the entire workload/row-count name, including cases skipped by default.
     #[arg(long)]
     case: Vec<String>,
     /// Run only this driver key (repeatable).
@@ -141,10 +141,6 @@ impl Args {
 struct Case {
     key: String,
     drivers: BTreeMap<String, String>,
-}
-
-fn normalized_workload(workload: &str) -> &str {
-    workload.strip_prefix("sync_").unwrap_or(workload)
 }
 
 fn source_files(directory: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -243,16 +239,18 @@ async fn discover_cases(
             continue;
         };
         let (_, [workload, driver, rows]) = captures.extract();
-        if !filters.is_empty() {
-            let normalized = normalized_workload(workload);
-            let key = format!("{normalized}/{rows}");
-            if !filters.iter().any(|filter| filter.is_match(&key)) {
-                continue;
-            }
+        let key = format!("{workload}/{rows}");
+        let name = key.strip_prefix("sync_").unwrap_or(&key);
+        let selected = if filters.is_empty() {
+            !matches!(name, "catalog_wide/0" | "wide_text/0")
+        } else {
+            filters.iter().any(|filter| filter.is_match(name))
+        };
+        if !selected {
+            continue;
         }
         available.insert(driver);
 
-        let key = format!("{workload}/{rows}");
         let case = if let Some(index) = cases.iter().position(|case| case.key == key) {
             &mut cases[index]
         } else {
