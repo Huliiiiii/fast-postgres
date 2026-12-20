@@ -11,6 +11,7 @@ mod sealed {
     use postgres_types::{FromSql, ToSql, Type};
 
     use super::{BytesMut, Error, IsNull, ParameterTypes};
+    use crate::wire::{DecodeError, decode_value};
 
     pub trait TypeRepr: 'static {
         const PG_TYPE: Type;
@@ -18,6 +19,10 @@ mod sealed {
         const OID: NonZeroU32;
         type Input<'a>: Send + Sync + ToSql + 'a;
         type Output: for<'row> FromSql<'row> + 'static;
+
+        fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, DecodeError> {
+            decode_value(index, Self::PG_TYPE_REF, raw)
+        }
     }
 
     pub trait ArrayType: TypeRepr {
@@ -111,6 +116,14 @@ where
 }
 
 macro_rules! builtin_types {
+    (@decode Text) => {
+        #[cfg(feature = "simd-utf8")]
+        fn decode(index: usize, raw: Option<&[u8]>) -> Result<String, crate::DecodeError> {
+            crate::wire::decode_value::<crate::SimdText<'_>>(index, Self::PG_TYPE_REF, raw)
+                .map(|text| text.0.to_owned())
+        }
+    };
+    (@decode $other:ident) => {};
     ($test:ident; $($marker:ident => ($pg:ident, $oid:literal, $input:ty, $output:ty),
         ($array_pg:ident, $array_oid:literal), |$value:pat_param| $size_hint:expr;)+) => {
         $(
@@ -125,6 +138,7 @@ macro_rules! builtin_types {
                 const OID: NonZeroU32 = NonZeroU32::new($oid).unwrap();
                 type Input<'a> = $input;
                 type Output = $output;
+                builtin_types!(@decode $marker);
             }
 
             impl ArrayType for $marker {
@@ -210,6 +224,10 @@ impl<T: TypeRepr> TypeRepr for Nullable<T> {
     const OID: NonZeroU32 = T::OID;
     type Input<'a> = Option<T::Input<'a>>;
     type Output = Option<T::Output>;
+
+    fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, crate::DecodeError> {
+        raw.map(|bytes| T::decode(index, Some(bytes))).transpose()
+    }
 }
 
 impl<T: ArrayType> ArrayType for Nullable<T> {
