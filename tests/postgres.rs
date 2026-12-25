@@ -34,15 +34,18 @@ fn startup_config() -> StartupConfig {
     }
 }
 
-fn config() -> Config {
-    let port = std::env::var("FAST_POSTGRES_TEST_PORT")
+fn fixture_port() -> u16 {
+    std::env::var("FAST_POSTGRES_TEST_PORT")
         .expect("FAST_POSTGRES_TEST_PORT is required")
         .parse()
-        .unwrap();
+        .unwrap()
+}
+
+fn config() -> Config {
     Config {
         endpoint: Endpoint::Tcp {
             host: "127.0.0.1".into(),
-            port,
+            port: fixture_port(),
             tls: None,
         },
         startup: startup_config(),
@@ -88,8 +91,7 @@ impl ParameterType for DecimalInt4 {
 #[ignore = "requires a PostgreSQL fixture"]
 fn queries_and_prepared_statements_return_typed_values() -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
-        let config = config();
-        let client = config.connect_smol().await?;
+        let client = config().connect_smol().await?;
         let rows = client
             .query::<(
                 DecimalInt4,
@@ -347,8 +349,7 @@ fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_queryin
 fn nested_rollback_preserves_outer_transaction_and_failed_commit_is_rejected()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
-        let config = config();
-        let mut client = config.connect_smol().await?;
+        let mut client = config().connect_smol().await?;
         client
             .execute::<()>("CREATE TEMP TABLE txn_test (value int4)", ())
             .await?;
@@ -389,8 +390,7 @@ fn nested_rollback_preserves_outer_transaction_and_failed_commit_is_rejected()
 #[ignore = "requires a PostgreSQL fixture"]
 fn pool_return_cleans_session_before_reuse() -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
-        let config = config();
-        let pool = Pool::new(config, NonZeroUsize::new(1).unwrap());
+        let pool = Pool::new(config(), NonZeroUsize::MIN);
         let lease = pool.acquire().await?;
         let pids = lease
             .query::<()>("SELECT pg_backend_pid()", ())
@@ -445,18 +445,8 @@ fn pool_return_cleans_session_before_reuse() -> Result<(), Box<dyn std::error::E
 fn a_latin1_database_uses_utf8_and_the_pool_replaces_a_session_that_switches_encoding()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
-        let port = std::env::var("FAST_POSTGRES_TEST_PORT")?.parse()?;
-        let config = Config {
-            endpoint: Endpoint::Tcp {
-                host: "127.0.0.1".into(),
-                port,
-                tls: None,
-            },
-            startup: StartupConfig {
-                database: "fixture_latin1".into(),
-                ..startup_config()
-            },
-        };
+        let mut config = config();
+        config.startup.database = "fixture_latin1".into();
         let pool = Pool::new(config, NonZeroUsize::MIN);
         let lease = pool.acquire().await?;
         let rows = lease
@@ -508,7 +498,7 @@ fn a_latin1_database_uses_utf8_and_the_pool_replaces_a_session_that_switches_enc
 #[ignore = "requires a PostgreSQL fixture"]
 fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
-        let port: u16 = std::env::var("FAST_POSTGRES_TEST_PORT")?.parse()?;
+        let port = fixture_port();
         #[cfg(unix)]
         if let Ok(dir) = std::env::var("FAST_POSTGRES_TEST_UNIX") {
             let config = Config {
@@ -545,18 +535,9 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
             );
         }
         if std::env::var_os("FAST_POSTGRES_TEST_SCRAM").is_some() {
-            let config = Config {
-                endpoint: Endpoint::Tcp {
-                    host: "127.0.0.1".into(),
-                    port,
-                    tls: None,
-                },
-                startup: StartupConfig {
-                    user: "fixture_scram".into(),
-                    password: Some("fixture-password".into()),
-                    ..startup_config()
-                },
-            };
+            let mut config = config();
+            config.startup.user = "fixture_scram".into();
+            config.startup.password = Some("fixture-password".into());
             let client = config.connect_smol().await?;
             assert_eq!(
                 client
@@ -729,8 +710,7 @@ fn failed_child_commit_releases_locks_and_parent_remains_usable()
 fn deferred_constraint_errors_are_reported_at_commit_and_connection_recovers()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
-        let config = config();
-        let mut client = config.connect_smol().await?;
+        let mut client = config().connect_smol().await?;
         client
             .execute::<()>("CREATE TEMP TABLE parent_fk (id int4 PRIMARY KEY)", ())
             .await?;
@@ -751,7 +731,7 @@ fn deferred_constraint_errors_are_reported_at_commit_and_connection_recovers()
         assert_eq!(
             client
                 .query::<()>("SELECT count(*)::int4 FROM child_fk", ())
-                .decode(|row| { row.try_get::<i32>(0) })
+                .decode(|row| row.try_get::<i32>(0))
                 .await?
                 .try_collect::<Vec<_>>()
                 .await?,

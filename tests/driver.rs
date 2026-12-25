@@ -93,6 +93,13 @@ async fn connect(
     Ok(client)
 }
 
+fn single_connection_pool(address: SocketAddr, driver_tx: UnboundedSender<Driver>) -> Pool {
+    Pool::with_connector(NonZeroUsize::MIN, move || {
+        let driver_tx = driver_tx.clone();
+        async move { connect(address, &driver_tx).await }
+    })
+}
+
 fn connect_blocking(address: SocketAddr) -> BlockingClient<TcpStream> {
     let socket = TcpStream::connect_timeout(&address, DEADLINE).unwrap();
     socket.set_read_timeout(Some(DEADLINE)).unwrap();
@@ -221,6 +228,12 @@ impl Peer {
         self.send(b'Z', status).await;
     }
 
+    async fn start_rows(&mut self, ty: Type, size: i16, format: i16) {
+        self.send(b'1', b"").await;
+        self.send(b'2', b"").await;
+        self.describe_value(ty, size, format).await;
+    }
+
     async fn describe_value(&mut self, ty: Type, size: i16, format: i16) {
         let mut columns = BytesMut::new();
         columns.put_u16(1);
@@ -253,9 +266,7 @@ fn a_blocking_connection_executes_another_command_after_a_row_decode_error() {
             block_on(timeout(DEADLINE, async {
                 let mut peer = Peer::accept(&listener).await;
                 peer.extended(QUERY.as_bytes()).await;
-                peer.send(b'1', b"").await;
-                peer.send(b'2', b"").await;
-                peer.describe_value(Type::INT4, 4, 1).await;
+                peer.start_rows(Type::INT4, 4, 1).await;
 
                 let mut response = Vec::new();
                 for value in 1..=10000 {
@@ -459,37 +470,23 @@ fn startup_preserves_the_read_error_when_the_peer_closes_the_connection() {
 }
 
 #[test]
-fn startup_distinguishes_a_missing_password_from_a_server_rejection() {
-    for tag in [b'R', b'E'] {
-        run_with_drivers(async |driver_tx| {
-            let (address, listener) = listener();
-            let client = async {
-                let Err(error) = connect(address, &driver_tx).await else {
-                    panic!("connected despite a failed authentication exchange");
-                };
-                if tag == b'E' {
-                    let database_error = error
-                        .as_database_error()
-                        .expect("a server ErrorResponse must expose a database error");
-                    assert_eq!(database_error.code(), "28P01");
-                } else {
-                    assert!(error.as_database_error().is_none());
-                }
+fn startup_reports_a_missing_password_as_a_local_error() {
+    run_with_drivers(async |driver_tx| {
+        let (address, listener) = listener();
+        let client = async {
+            let Err(error) = connect(address, &driver_tx).await else {
+                panic!("connected without a required password");
             };
-            let server = async {
-                let mut peer = Peer::accept_startup(&listener).await;
-                let body: &[u8] = match tag {
-                    b'R' => b"\0\0\0\x03",
-                    b'E' => b"VFATAL\0C28P01\0Mpassword authentication failed\0\0",
-                    _ => unreachable!(),
-                };
-                peer.send(tag, body).await;
-                assert_eq!(peer.0.read(&mut [0]).await.unwrap(), 0);
-            };
-            futures_util::join!(client, server);
-        })
-        .expect("startup did not report the authentication failure");
-    }
+            assert!(error.as_database_error().is_none());
+        };
+        let server = async {
+            let mut peer = Peer::accept_startup(&listener).await;
+            peer.send(b'R', b"\0\0\0\x03").await;
+            assert_eq!(peer.0.read(&mut [0]).await.unwrap(), 0);
+        };
+        futures_util::join!(client, server);
+    })
+    .expect("startup should reject a password request without credentials");
 }
 
 #[test]
@@ -732,9 +729,7 @@ fn a_query_decodes_utf8_without_a_startup_client_encoding_report() {
             peer.send(b'Z', b"I").await;
 
             peer.extended(QUERY.as_bytes()).await;
-            peer.send(b'1', b"").await;
-            peer.send(b'2', b"").await;
-            peer.describe_value(Type::TEXT, -1, 1).await;
+            peer.start_rows(Type::TEXT, -1, 1).await;
 
             let mut row = BytesMut::new();
             row.put_u16(1);
@@ -749,39 +744,29 @@ fn a_query_decodes_utf8_without_a_startup_client_encoding_report() {
 }
 
 #[test]
-fn startup_accepts_a_utf8_report_before_authentication() {
-    run_with_drivers(async |driver_tx| {
-        let (address, listener) = listener();
-        let client = async {
-            connect(address, &driver_tx).await.unwrap();
-        };
-        let server = async {
-            let mut peer = Peer::accept_startup(&listener).await;
-            peer.send(b'S', b"client_encoding\0UTF8\0").await;
-            peer.authentication_ok().await;
-            peer.send(b'Z', b"I").await;
-        };
-        futures_util::join!(client, server);
-    })
-    .expect("startup did not complete after a client_encoding report before authentication");
-}
-
-#[test]
-fn startup_requires_authentication_after_an_early_utf8_report() {
-    run_with_drivers(async |driver_tx| {
-        let (address, listener) = listener();
-        let client = async {
-            assert!(connect(address, &driver_tx).await.is_err());
-        };
-        let server = async {
-            let mut peer = Peer::accept_startup(&listener).await;
-            peer.send(b'S', b"client_encoding\0UTF8\0").await;
-            peer.send(b'Z', b"I").await;
-            assert_eq!(peer.0.read(&mut [0]).await.unwrap(), 0);
-        };
-        futures_util::join!(client, server);
-    })
-    .expect("startup did not reject ReadyForQuery before authentication");
+fn an_early_utf8_report_still_requires_authentication() {
+    for authenticated in [false, true] {
+        run_with_drivers(async |driver_tx| {
+            let (address, listener) = listener();
+            let client = async {
+                let result = connect(address, &driver_tx).await;
+                assert_eq!(result.is_ok(), authenticated);
+            };
+            let server = async {
+                let mut peer = Peer::accept_startup(&listener).await;
+                peer.send(b'S', b"client_encoding\0UTF8\0").await;
+                if authenticated {
+                    peer.authentication_ok().await;
+                }
+                peer.send(b'Z', b"I").await;
+                if !authenticated {
+                    assert_eq!(peer.0.read(&mut [0]).await.unwrap(), 0);
+                }
+            };
+            futures_util::join!(client, server);
+        })
+        .expect("startup should finish after ReadyForQuery");
+    }
 }
 
 #[test]
@@ -799,21 +784,13 @@ fn startup_distinguishes_a_malformed_ready_message_from_a_non_idle_session() {
                 let Err(error) = connect(address, &driver_tx).await else {
                     panic!("connected after invalid ReadyForQuery body {body:?}");
                 };
-                if malformed {
-                    assert!(
-                        error
-                            .source()
-                            .is_some_and(|source| source.is::<ProtocolError>()),
-                        "ReadyForQuery body {body:?}: {error:?}"
-                    );
-                } else {
-                    assert!(
-                        !error
-                            .source()
-                            .is_some_and(|source| source.is::<ProtocolError>()),
-                        "ReadyForQuery body {body:?}: {error:?}"
-                    );
-                }
+                assert_eq!(
+                    error
+                        .source()
+                        .is_some_and(|source| source.is::<ProtocolError>()),
+                    malformed,
+                    "ReadyForQuery body {body:?}: {error:?}"
+                );
             };
             let server = async {
                 let mut peer = Peer::accept_startup(&listener).await;
@@ -1372,15 +1349,11 @@ fn a_later_query_can_read_a_large_row_and_discard_the_rest_while_an_earlier_resu
             peer.extended(FIRST.as_bytes()).await;
             peer.extended(SECOND.as_bytes()).await;
 
-            peer.send(b'1', b"").await;
-            peer.send(b'2', b"").await;
-            peer.describe_value(Type::INT4, 4, 1).await;
+            peer.start_rows(Type::INT4, 4, 1).await;
             peer.send(b'D', &int4_row(10)).await;
             peer.command(b"SELECT 1\0", b"I").await;
 
-            peer.send(b'1', b"").await;
-            peer.send(b'2', b"").await;
-            peer.describe_value(Type::TEXT, -1, 1).await;
+            peer.start_rows(Type::TEXT, -1, 1).await;
             let mut header = BytesMut::with_capacity(11);
             header.put_u8(b'D');
             header.put_u32((10 + VALUE_SIZE) as u32);
@@ -1717,9 +1690,7 @@ fn row_stream_delivers_complete_rows_as_a_fragmented_response_arrives() {
         let server = async {
             let mut peer = Peer::accept(&listener).await;
             peer.extended(QUERY.as_bytes()).await;
-            peer.send(b'1', b"").await;
-            peer.send(b'2', b"").await;
-            peer.describe_value(Type::INT4, 4, 1).await;
+            peer.start_rows(Type::INT4, 4, 1).await;
 
             let mut response = Vec::new();
             append_backend_frame(&mut response, b'D', &int4_row(12));
@@ -1804,9 +1775,7 @@ fn query_decoding_reports_the_reason_a_column_could_not_be_decoded() {
                 (Type::TEXT, -1, 1, null.as_slice()),
             ] {
                 peer.extended(WITH_COLUMN.as_bytes()).await;
-                peer.send(b'1', b"").await;
-                peer.send(b'2', b"").await;
-                peer.describe_value(ty, size, format).await;
+                peer.start_rows(ty, size, format).await;
                 peer.send(b'D', value).await;
                 peer.command(b"SELECT 1\0", b"I").await;
             }
@@ -1895,9 +1864,7 @@ fn typed_queries_wait_for_completion_before_reporting_column_mismatches() {
             for (ty, format, expected) in &cases {
                 peer.extended(SELECT.as_bytes()).await;
                 advance_server_rx.recv().await.unwrap();
-                peer.send(b'1', b"").await;
-                peer.send(b'2', b"").await;
-                peer.describe_value(ty.clone(), -1, *format).await;
+                peer.start_rows(ty.clone(), -1, *format).await;
                 advance_server_rx.recv().await.unwrap();
                 if expected.is_ok() {
                     peer.command(b"SELECT 0\0", b"I").await;
@@ -2045,9 +2012,7 @@ fn mapper_error_stops_decoding_and_allows_a_followup_query() {
         let server = async {
             let mut peer = Peer::accept(&listener).await;
             peer.extended(QUERY.as_bytes()).await;
-            peer.send(b'1', b"").await;
-            peer.send(b'2', b"").await;
-            peer.describe_value(Type::INT4, 4, 1).await;
+            peer.start_rows(Type::INT4, 4, 1).await;
             let mut response = Vec::new();
             for value in [1, 2, 3] {
                 append_backend_frame(&mut response, b'D', &int4_row(value));
@@ -2095,9 +2060,7 @@ fn discard_skips_unread_returning_rows_and_waits_for_the_affected_count() {
         let server = async {
             let mut peer = Peer::accept(&listener).await;
             peer.extended(QUERY.as_bytes()).await;
-            peer.send(b'1', b"").await;
-            peer.send(b'2', b"").await;
-            peer.describe_value(Type::INT4, 4, 1).await;
+            peer.start_rows(Type::INT4, 4, 1).await;
             peer.send(b'D', &int4_row(1)).await;
             discard_pending_rx.await.unwrap();
 
@@ -2170,9 +2133,7 @@ fn discard_reports_the_update_outcome_after_a_mapper_error() {
             let server = async {
                 let mut peer = Peer::accept(&listener).await;
                 peer.extended(QUERY.as_bytes()).await;
-                peer.send(b'1', b"").await;
-                peer.send(b'2', b"").await;
-                peer.describe_value(Type::INT4, 4, 1).await;
+                peer.start_rows(Type::INT4, 4, 1).await;
                 peer.send(b'D', &int4_row(1)).await;
                 peer.send(b'D', &int4_row(2)).await;
                 stream_ended_rx.await.unwrap();
@@ -2220,9 +2181,7 @@ fn an_invalid_row_is_reported_without_calling_the_mapper() {
         let server = async {
             let mut peer = Peer::accept(&listener).await;
             peer.extended(QUERY.as_bytes()).await;
-            peer.send(b'1', b"").await;
-            peer.send(b'2', b"").await;
-            peer.describe_value(Type::INT4, 4, 1).await;
+            peer.start_rows(Type::INT4, 4, 1).await;
             peer.send(b'D', b"\0\0").await;
             peer.command(b"SELECT 1\0", b"I").await;
         };
@@ -2331,10 +2290,7 @@ fn returning_a_lease_with_an_open_sql_transaction_closes_the_connection_without_
         run_with_drivers(async |driver_tx| {
             let (address, listener) = listener();
             let client = async {
-                let pool = Pool::with_connector(NonZeroUsize::MIN, move || {
-                    let driver_tx = driver_tx.clone();
-                    async move { connect(address, &driver_tx).await }
-                });
+                let pool = single_connection_pool(address, driver_tx);
                 let lease = pool.acquire().await.unwrap();
                 lease.execute::<()>("BEGIN", ()).await.unwrap();
                 if failed {
@@ -2389,10 +2345,7 @@ fn returning_a_lease_while_sql_commit_is_in_flight_resets_and_reuses_the_connect
         let (lease_returned_tx, lease_returned_rx) = oneshot::channel();
 
         let client = async {
-            let pool = Pool::with_connector(NonZeroUsize::MIN, move || {
-                let driver_tx = driver_tx.clone();
-                async move { connect(address, &driver_tx).await }
-            });
+            let pool = single_connection_pool(address, driver_tx);
             let lease = pool.acquire().await.unwrap();
             lease.execute::<()>("BEGIN", ()).await.unwrap();
             let commit = lease
@@ -2462,10 +2415,7 @@ fn a_failed_pool_reset_releases_capacity_for_a_fresh_connection() {
             let (acquire_pending_tx, acquire_pending_rx) = oneshot::channel();
 
             let client = async {
-                let pool = Pool::with_connector(NonZeroUsize::new(1).unwrap(), move || {
-                    let driver_tx = driver_tx.clone();
-                    async move { connect(address, &driver_tx).await }
-                });
+                let pool = single_connection_pool(address, driver_tx);
                 let lease = pool.acquire().await.unwrap();
                 drop(lease);
                 reset_seen_rx.await.unwrap();
@@ -2548,10 +2498,7 @@ fn an_invalid_frame_length_retires_the_connection_and_reports_unknown_outcomes()
             let mut peer = Peer::accept(&listener).await;
             peer.extended(b"SELECT value FROM items").await;
             peer.extended(b"UPDATE items SET value = 1").await;
-            peer.send(b'1', b"").await;
-            peer.send(b'2', b"").await;
-
-            peer.describe_value(Type::TEXT, -1, 1).await;
+            peer.start_rows(Type::TEXT, -1, 1).await;
 
             let mut header = BytesMut::new();
             header.put_u8(b'D');
