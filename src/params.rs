@@ -6,6 +6,8 @@ use bytes::BytesMut;
 use postgres_types::{Format, IsNull, ToSql, Type};
 
 mod array;
+#[cfg(feature = "jiff")]
+mod jiff;
 
 mod sealed {
     use std::num::NonZeroU32;
@@ -117,15 +119,14 @@ where
     assert!(<T::Output as FromSql>::accepts(pg_type));
 }
 
+#[cfg(feature = "simd-utf8")]
+#[inline]
+fn decode_text(index: usize, raw: Option<&[u8]>) -> Result<String, crate::DecodeError> {
+    crate::wire::decode_value::<crate::SimdText<'_>>(index, Text::PG_TYPE_REF, raw)
+        .map(|text| text.0.to_owned())
+}
+
 macro_rules! builtin_types {
-    (@decode Text) => {
-        #[cfg(feature = "simd-utf8")]
-        fn decode(index: usize, raw: Option<&[u8]>) -> Result<String, crate::DecodeError> {
-            crate::wire::decode_value::<crate::SimdText<'_>>(index, Self::PG_TYPE_REF, raw)
-                .map(|text| text.0.to_owned())
-        }
-    };
-    (@decode $other:ident) => {};
     ($(
         $marker:ident {
             pg_type: $pg:ident,
@@ -133,6 +134,10 @@ macro_rules! builtin_types {
             input: $input:ty,
             output: $output:ty,
             size_hint: |$value:pat_param| $size_hint:expr,
+            $(
+                $(#[$attr:meta])*
+                decode: $decode:path,
+            )?
         }
     )+) => {
         $(
@@ -147,7 +152,14 @@ macro_rules! builtin_types {
                 const OID: NonZeroU32 = NonZeroU32::new($oid).unwrap();
                 type Input<'a> = $input;
                 type Output = $output;
-                builtin_types!(@decode $marker);
+
+                $(
+                    $(#[$attr])*
+                    #[inline]
+                    fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, crate::DecodeError> {
+                        $decode(index, raw)
+                    }
+                )?
             }
 
             impl ParameterType for $marker {
@@ -227,6 +239,8 @@ builtin_types! {
         input: &'a str,
         output: String,
         size_hint: |value| value.len(),
+        #[cfg(feature = "simd-utf8")]
+        decode: decode_text,
     }
     Bytea {
         pg_type: BYTEA,
@@ -242,30 +256,31 @@ builtin_types! {
     Date {
         pg_type: DATE,
         oid: 1082,
-        input: jiff::civil::Date,
-        output: jiff::civil::Date,
+        input: ::jiff::civil::Date,
+        output: ::jiff::civil::Date,
         size_hint: |_| 4,
     }
     Time {
         pg_type: TIME,
         oid: 1083,
-        input: jiff::civil::Time,
-        output: jiff::civil::Time,
+        input: ::jiff::civil::Time,
+        output: ::jiff::civil::Time,
         size_hint: |_| 8,
     }
     Timestamp {
         pg_type: TIMESTAMP,
         oid: 1114,
-        input: jiff::civil::DateTime,
-        output: jiff::civil::DateTime,
+        input: ::jiff::civil::DateTime,
+        output: ::jiff::civil::DateTime,
         size_hint: |_| 8,
     }
     Timestamptz {
         pg_type: TIMESTAMPTZ,
         oid: 1184,
-        input: jiff::Timestamp,
-        output: jiff::Timestamp,
+        input: ::jiff::Timestamp,
+        output: ::jiff::Timestamp,
         size_hint: |_| 8,
+        decode: jiff::decode_timestamptz,
     }
 }
 
