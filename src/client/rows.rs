@@ -1,3 +1,4 @@
+use std::future::poll_fn;
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::pin::{Pin, pin};
@@ -9,7 +10,7 @@ use futures_util::Stream;
 
 use crate::driver::{RowColumns, RowStreamEvent};
 use crate::error::{ProtocolError, RequestError, SubmitError};
-use crate::wire::{Row, RowFrames, check_compatibility};
+use crate::wire::{ColumnMeta, Row, RowFrames, check_compatibility};
 use crate::{DecodeError, RowTypes};
 
 #[derive(Debug, thiserror::Error)]
@@ -48,26 +49,61 @@ enum Completion {
     Complete(Option<u64>),
 }
 
+pub trait RowDecoder {
+    type Output;
+
+    const OIDS: &'static [u32];
+
+    fn decode(&mut self, row: Row<'_>) -> Result<Self::Output, DecodeError>;
+}
+
+impl<T, F> RowDecoder for F
+where
+    F: FnMut(Row<'_>) -> Result<T, DecodeError>,
+{
+    type Output = T;
+
+    const OIDS: &'static [u32] = &[];
+
+    #[inline]
+    fn decode(&mut self, row: Row<'_>) -> Result<T, DecodeError> {
+        self(row)
+    }
+}
+
+pub(crate) type TypedDecoder<R> = PhantomData<fn() -> R>;
+
+impl<R: RowTypes> RowDecoder for TypedDecoder<R> {
+    type Output = R::Values;
+
+    const OIDS: &'static [u32] = R::OIDS;
+
+    #[inline]
+    fn decode(&mut self, row: Row<'_>) -> Result<R::Values, DecodeError> {
+        R::decode(row)
+    }
+}
+
 /// A stream of decoded query rows.
 ///
 /// A result validation or decoding error ends iteration.
-pub struct Rows<'a, F> {
+pub struct Rows<'a, D> {
     scope: PhantomData<&'a ()>,
     stream: RowStream,
     completion: Completion,
     columns: Option<RowColumns>,
     values: Vec<Option<Range<usize>>>,
-    decoder: F,
+    decoder: D,
 }
 
 /// A stream of decoded tuples using the PostgreSQL types in `R`.
-pub type TypedRows<'a, R> = Rows<'a, PhantomData<fn() -> R>>;
+pub type TypedRows<'a, R> = Rows<'a, TypedDecoder<R>>;
 
-impl<'a, F> Rows<'a, F> {
+impl<'a, D> Rows<'a, D> {
     pub(super) fn new(
         row_events_rx: mpsc::BoundedReceiver<RowStreamEvent>,
         completion_recv: oneshot::Receiver<Result<Option<u64>, RequestError>>,
-        decoder: F,
+        decoder: D,
     ) -> Self {
         Self {
             scope: PhantomData,
@@ -109,37 +145,20 @@ impl<'a, F> Rows<'a, F> {
             .await
             .map_err(RequestError::completion_lost)?
     }
+}
 
-    fn poll_rows<T>(
-        &mut self,
-        cx: &mut Context<'_>,
-        expected_oids: &[u32],
-        mut decode: impl FnMut(&mut F, Row<'_>) -> Result<T, DecodeError>,
-    ) -> Poll<Option<Result<T, QueryError>>> {
+impl<D: RowDecoder> Rows<'_, D> {
+    fn poll_fill_batch(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), QueryError>> {
         if matches!(self.stream, RowStream::Failed) {
-            return Poll::Ready(None);
+            return Poll::Ready(Ok(()));
         }
         while let RowStream::Reading {
             row_events_rx,
             batch,
         } = &mut self.stream
         {
-            if let Some(current) = batch {
-                let data = current.next_row();
-                let row = match self.columns.as_deref() {
-                    Some(columns) => Row::new(columns, data, &mut self.values),
-                    None => Err(ProtocolError::new("DataRow without RowDescription")),
-                };
-                let decoded = match row {
-                    Ok(row) => decode(&mut self.decoder, row).map_err(QueryError::Decode),
-                    Err(error) => Err(QueryError::InvalidRow(error)),
-                };
-                if decoded.is_err() {
-                    self.stream = RowStream::Failed;
-                } else if current.is_empty() {
-                    *batch = None;
-                }
-                return Poll::Ready(Some(decoded));
+            if batch.is_some() {
+                return Poll::Ready(Ok(()));
             }
 
             let Ok(event) = ready!(pin!(row_events_rx.recv()).poll(cx)) else {
@@ -151,13 +170,13 @@ impl<'a, F> Rows<'a, F> {
                 RowStreamEvent::NoData => None,
                 RowStreamEvent::Rows(incoming) => {
                     *batch = Some(incoming);
-                    continue;
+                    return Poll::Ready(Ok(()));
                 }
             };
 
-            if !expected_oids.is_empty()
+            if !D::OIDS.is_empty()
                 && let Err(error) =
-                    check_compatibility(columns.as_deref().unwrap_or_default(), expected_oids)
+                    check_compatibility(columns.as_deref().unwrap_or_default(), D::OIDS)
             {
                 self.stream = RowStream::IncompatibleColumns(error);
                 break;
@@ -166,56 +185,104 @@ impl<'a, F> Rows<'a, F> {
         }
 
         let Completion::Pending(completion_recv) = &mut self.completion else {
-            return Poll::Ready(None);
+            return Poll::Ready(Ok(()));
         };
 
         let result = ready!(Pin::new(completion_recv).poll(cx))
             .unwrap_or_else(|error| Err(RequestError::completion_lost(error)));
 
-        let (affected, request_error) = match result {
-            Ok(affected) => (affected, None),
-            Err(error) => (None, Some(error)),
-        };
+        Poll::Ready({
+            let affected = result.as_ref().copied().unwrap_or(None);
+            self.completion = Completion::Complete(affected);
 
-        self.completion = Completion::Complete(affected);
-
-        let error = match (
-            request_error,
-            std::mem::replace(&mut self.stream, RowStream::Drained),
-        ) {
-            (Some(request), RowStream::IncompatibleColumns(columns)) => {
-                QueryError::RequestWithColumnError { request, columns }
+            let stream = std::mem::replace(&mut self.stream, RowStream::Drained);
+            let outcome = match (result, stream) {
+                (Ok(_), RowStream::IncompatibleColumns(columns)) => {
+                    Err(QueryError::Decode(columns))
+                }
+                (Ok(_), _) => Ok(()),
+                (Err(request), RowStream::IncompatibleColumns(columns)) => {
+                    Err(QueryError::RequestWithColumnError { request, columns })
+                }
+                (Err(request), _) => Err(QueryError::Request(request)),
+            };
+            if outcome.is_err() {
+                self.stream = RowStream::Failed;
             }
-            (Some(request), _) => QueryError::Request(request),
-            (None, RowStream::IncompatibleColumns(columns)) => QueryError::Decode(columns),
-            (None, _) => return Poll::Ready(None),
-        };
-        self.stream = RowStream::Failed;
-
-        Poll::Ready(Some(Err(error)))
-    }
-}
-
-// The decoder is called through &mut F and is never pinned.
-impl<F> Unpin for Rows<'_, F> {}
-
-impl<T, F> Stream for Rows<'_, F>
-where
-    F: for<'row> FnMut(Row<'row>) -> Result<T, DecodeError>,
-{
-    type Item = Result<T, QueryError>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().poll_rows(cx, &[], |decode, row| decode(row))
-    }
-}
-
-impl<R: RowTypes> Stream for Rows<'_, PhantomData<fn() -> R>> {
-    type Item = Result<R::Values, QueryError>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().poll_rows(cx, R::OIDS, |_, row| {
-            R::decode(|index| row.raw_value(index))
+            outcome
         })
     }
+
+    /// Collects all remaining rows in order.
+    pub async fn collect_all(mut self) -> Result<Vec<D::Output>, QueryError> {
+        self.collect_remaining().await
+    }
+
+    pub(crate) async fn collect_remaining(&mut self) -> Result<Vec<D::Output>, QueryError> {
+        let mut rows = Vec::new();
+        loop {
+            poll_fn(|cx| self.poll_fill_batch(cx)).await?;
+            let RowStream::Reading { batch, .. } = &mut self.stream else {
+                return Ok(rows);
+            };
+
+            let Some(mut frames) = batch.take() else {
+                unreachable!("poll_fill_batch returned without filling the current batch");
+            };
+            let columns = self.columns.as_deref();
+            while !frames.is_empty() {
+                rows.push(decode_next(
+                    &mut frames,
+                    columns,
+                    &mut self.values,
+                    &mut self.decoder,
+                )?);
+            }
+        }
+    }
+}
+
+// The decoder is called through &mut D and is never pinned.
+impl<D> Unpin for Rows<'_, D> {}
+
+impl<D: RowDecoder> Stream for Rows<'_, D> {
+    type Item = Result<D::Output, QueryError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        ready!(this.poll_fill_batch(cx))?;
+        let RowStream::Reading { batch, .. } = &mut this.stream else {
+            return Poll::Ready(None);
+        };
+
+        let frames = batch
+            .as_mut()
+            .expect("a readable stream should have a batch");
+        let result = decode_next(
+            frames,
+            this.columns.as_deref(),
+            &mut this.values,
+            &mut this.decoder,
+        );
+        if result.is_err() {
+            this.stream = RowStream::Failed;
+        } else if frames.is_empty() {
+            *batch = None;
+        }
+        Poll::Ready(Some(result))
+    }
+}
+
+#[inline]
+fn decode_next<D: RowDecoder>(
+    frames: &mut RowFrames,
+    columns: Option<&[ColumnMeta]>,
+    values: &mut Vec<Option<Range<usize>>>,
+    decoder: &mut D,
+) -> Result<D::Output, QueryError> {
+    let columns = columns.ok_or_else(|| {
+        QueryError::InvalidRow(ProtocolError::new("DataRow without RowDescription"))
+    })?;
+    let row = Row::new(columns, frames.next_row(), values).map_err(QueryError::InvalidRow)?;
+    decoder.decode(row).map_err(QueryError::Decode)
 }

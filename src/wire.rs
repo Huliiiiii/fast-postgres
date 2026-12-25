@@ -33,6 +33,15 @@ pub struct ColumnMeta {
 }
 
 impl ColumnMeta {
+    #[cfg(test)]
+    pub(crate) fn binary(name: &str, ty: &Type) -> Self {
+        Self {
+            name: name.to_owned(),
+            type_oid: ty.oid(),
+            format: BINARY_RESULT_FORMAT,
+        }
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

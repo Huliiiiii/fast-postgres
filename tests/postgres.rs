@@ -555,62 +555,34 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
 
 #[test]
 #[ignore = "requires a PostgreSQL fixture"]
-fn queries_accept_large_bytea_parameters() -> Result<(), Box<dyn std::error::Error>> {
-    block_on(async {
+fn queries_accept_large_bytea_parameters_and_deliver_the_following_row()
+-> Result<(), Box<dyn std::error::Error>> {
+    let large_payload: Vec<_> = (0..64 * 1024 * 1024)
+        .map(|index| u8::try_from(index % 251).unwrap())
+        .collect();
+    block_on(timeout(Duration::from_secs(15), async {
         let client = config().connect_smol().await?;
-        let sql = "SELECT octet_length($1::bytea)";
+        let statement = client
+            .prepare::<(Bytea,)>("SELECT octet_length($1::bytea)")
+            .await?;
         let payload = vec![0xa5; 10 * 1024 * 1024];
-        let expected = [i32::try_from(payload.len())?];
-
-        let statement = client.prepare::<(Bytea,)>(sql).await?;
-        assert_eq!(
-            client
-                .query_prepared(&statement, (&payload,))
-                .decode(|row| row.try_get::<i32>(0))
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?,
-            expected
-        );
-
-        let payload: Vec<_> = (0..64 * 1024 * 1024)
-            .map(|index| u8::try_from(index % 251).unwrap())
-            .collect();
         let rows = client
-            .query::<(Bytea,)>("SELECT $1::bytea", (&payload,))
+            .query_prepared(&statement, (&payload,))
+            .decode(|row| row.try_get::<i32>(0))
+            .await?
+            .collect_all()
+            .await?;
+        assert_eq!(rows, [i32::try_from(payload.len())?]);
+
+        let sql = "SELECT CASE i WHEN 1 THEN $1::bytea ELSE decode('01', 'hex') END \
+                   FROM generate_series(1, 2) AS i ORDER BY i";
+        let rows = client
+            .query::<(Bytea,)>(sql, (&large_payload,))
             .decode(|row| row.try_get::<&[u8]>(0).map(<[u8]>::to_vec))
             .await?
             .try_collect::<Vec<_>>()
             .await?;
-        assert_eq!(rows, [payload]);
-        Ok(())
-    })
-}
-
-#[test]
-#[ignore = "requires a PostgreSQL fixture"]
-fn queries_deliver_large_rows_and_the_rows_that_follow() -> Result<(), Box<dyn std::error::Error>> {
-    block_on(timeout(Duration::from_secs(15), async {
-        let client = config().connect_smol().await?;
-        let sql = "SELECT CASE i WHEN 1 THEN repeat('x', $1::int4)::bytea ELSE decode('01', 'hex') END \
-                   FROM generate_series(1, 2) AS i ORDER BY i";
-        let size = 64 * 1024 * 1024;
-        let rows = client
-            .query::<(Int4,)>(sql, (size,))
-            .decode(|row| {
-                let bytes = row.try_get::<&[u8]>(0)?;
-                Ok((bytes.len(), bytes.first().copied(), bytes.last().copied()))
-            })
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        assert_eq!(
-            rows,
-            [
-                (usize::try_from(size)?, Some(b'x'), Some(b'x')),
-                (1, Some(1), Some(1)),
-            ]
-        );
+        assert!(rows == [large_payload, vec![1]]);
         Ok(())
     }))
     .expect("large rows and their successors must be delivered within the deadline")

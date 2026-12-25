@@ -1919,12 +1919,12 @@ fn typed_queries_report_missing_columns_when_the_server_sends_no_data() {
             assert!(rows.next().await.is_none());
             assert_eq!(rows.rows_affected(), Some(1));
 
-            let mut rows = client
+            let rows = client
                 .query::<()>(UPDATE, ())
                 .decode_as::<(Int4,)>()
                 .await
                 .unwrap();
-            let error = rows.next().await.unwrap().unwrap_err();
+            let error = rows.collect_all().await.unwrap_err();
             assert!(matches!(
                 error,
                 QueryError::RequestWithColumnError {
