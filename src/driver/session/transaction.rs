@@ -224,6 +224,8 @@ impl Session {
         }
     }
 
+    #[cold]
+    #[optimize(size)]
     fn unexpected_finish_response(
         flight: &Flight,
         status: TransactionStatus,

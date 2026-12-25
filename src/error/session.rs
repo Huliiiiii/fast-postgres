@@ -58,6 +58,8 @@ impl SessionEnd {
         Self::from_failure(SessionFailure::UnsupportedClientEncoding { reported })
     }
 
+    #[cold]
+    #[optimize(size)]
     pub(crate) fn decode_message(operation: Option<&'static str>, source: ProtocolError) -> Self {
         let error = match operation {
             Some(operation) => ProtocolError::with_source(

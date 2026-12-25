@@ -66,6 +66,8 @@ impl PrepareResponse {
         }
     }
 
+    #[cold]
+    #[optimize(size)]
     pub(super) fn unexpected_message(&self, actual: &str) -> SessionEnd {
         let expected = match self {
             Self::AwaitingParseComplete { .. } => "ParseComplete",

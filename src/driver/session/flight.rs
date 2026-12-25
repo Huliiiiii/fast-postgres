@@ -86,6 +86,8 @@ impl InFlight {
         }
     }
 
+    #[cold]
+    #[optimize(size)]
     pub(super) fn unexpected_message(&self, actual: &str) -> SessionEnd {
         if let Self::Prepare { response, .. } = self {
             return response.unexpected_message(actual);
