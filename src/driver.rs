@@ -26,7 +26,7 @@ pub(crate) const RESULT_QUEUE_CAPACITY: usize = 2;
 /// Maximum number of requests in one connection's input queue.
 const MAX_QUEUED: usize = 32;
 /// Maximum number of bytes per socket read.
-const READ_CHUNK_SIZE: usize = 32 * 1024;
+const READ_CHUNK_SIZE: usize = 8 * 1024;
 
 pub(crate) enum RowColumns {
     Portal(Box<[ColumnMeta]>),
