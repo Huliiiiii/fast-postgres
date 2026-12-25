@@ -19,7 +19,7 @@ use futures_util::FutureExt;
 use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use postgres_protocol::message::backend::PARAMETER_STATUS_TAG;
 
-use crate::blocking::BlockingClient;
+use crate::blocking;
 use crate::client::Client;
 use crate::driver::{self, Driver, retry_interrupted};
 use crate::error::{DatabaseError, ProtocolError};
@@ -203,7 +203,7 @@ where
 fn start_blocking_on<S: Read + Write>(
     mut stream: S,
     mut action: StartupAction<'_>,
-) -> Result<BlockingClient<S>, ConnectError> {
+) -> Result<blocking::Client<S>, ConnectError> {
     loop {
         let startup = match action {
             StartupAction::Write { bytes, startup } => {
@@ -215,7 +215,7 @@ fn start_blocking_on<S: Read + Write>(
                 startup
             }
             StartupAction::Read(startup) => startup,
-            StartupAction::Ready => return Ok(BlockingClient::attach(stream)),
+            StartupAction::Ready => return Ok(blocking::Client::attach(stream)),
         };
         let mut header = [0; HEADER_LEN];
         stream
@@ -255,7 +255,7 @@ impl StartupConfig {
     pub fn connect_blocking_on<S: Read + Write>(
         &self,
         transport: S,
-    ) -> Result<BlockingClient<S>, ConnectError> {
+    ) -> Result<blocking::Client<S>, ConnectError> {
         start_blocking_on(transport, self.startup()?)
     }
 

@@ -22,8 +22,8 @@ use fast_postgres::error::{
 use fast_postgres::params::{Int4, Nullable, ParameterType, Text};
 use fast_postgres::postgres_types::{Format, IsNull, Kind, Type, WasNull, WrongType};
 use fast_postgres::{
-    BlockingClient, Client, ConnectError, DecodeError, DecodeErrorKind, Driver, Pool, PrepareError,
-    QueryError, StartupConfig, TransactionError,
+    Client, ConnectError, DecodeError, DecodeErrorKind, Driver, Pool, PrepareError, QueryError,
+    StartupConfig, TransactionError, blocking,
 };
 #[cfg(feature = "smol")]
 use fast_postgres::{Config, Endpoint, Tls};
@@ -100,7 +100,7 @@ fn single_connection_pool(address: SocketAddr, driver_tx: UnboundedSender<Driver
     })
 }
 
-fn connect_blocking(address: SocketAddr) -> BlockingClient<TcpStream> {
+fn connect_blocking(address: SocketAddr) -> blocking::Client<TcpStream> {
     let socket = TcpStream::connect_timeout(&address, DEADLINE).unwrap();
     socket.set_read_timeout(Some(DEADLINE)).unwrap();
     socket.set_write_timeout(Some(DEADLINE)).unwrap();
@@ -256,9 +256,9 @@ impl Peer {
 }
 
 #[test]
-fn a_blocking_connection_executes_another_command_after_a_row_decode_error() {
+fn blocking_collect_all_preserves_the_decode_error_after_completion_or_disconnect() {
     const QUERY: &str = "SELECT generate_series(1, 10000)";
-    const NEXT_COMMAND: &str = "UPDATE items SET value = 2";
+    const SECOND_QUERY: &str = "SELECT 1";
 
     let (address, listener) = listener();
     thread::scope(|scope| {
@@ -275,20 +275,29 @@ fn a_blocking_connection_executes_another_command_after_a_row_decode_error() {
                 append_backend_frame(&mut response, b'C', b"SELECT 10000\0");
                 append_backend_frame(&mut response, b'Z', b"I");
                 peer.0.write_all(&response).await.unwrap();
-                peer.execute(NEXT_COMMAND.as_bytes(), b"UPDATE 2\0").await;
+
+                peer.extended(SECOND_QUERY.as_bytes()).await;
+                peer.start_rows(Type::INT4, 4, 1).await;
+                peer.send(b'D', &int4_row(1)).await;
+                // Close the connection before CommandComplete.
             }))
-            .expect("the connection must drain the result and send the next command");
+            .expect("the connection should drain the first result and send the second query");
         });
 
         let mut client = connect_blocking(address);
-        let error = client
-            .query::<()>(QUERY, ())
-            .decode(|row| row.try_get::<String>(0))
-            .unwrap_err();
-        assert!(
-            matches!(error, QueryError::Decode(error) if error.kind() == DecodeErrorKind::TypeMismatch)
-        );
-        assert_eq!(client.execute::<()>(NEXT_COMMAND, ()).unwrap(), Some(2));
+        for sql in [QUERY, SECOND_QUERY] {
+            let error = client
+                .query::<()>(sql, ())
+                .decode(|row| row.try_get::<String>(0))
+                .unwrap()
+                .collect_all()
+                .unwrap_err();
+            assert!(
+                matches!(error, QueryError::Decode(error) if error.kind() == DecodeErrorKind::TypeMismatch),
+                "{sql}"
+            );
+        }
+        assert!(client.is_closed());
     });
 }
 
@@ -298,7 +307,7 @@ fn a_blocking_prepared_query_reports_a_server_error_after_decoding_a_row() {
     const NEXT_COMMAND: &str = "UPDATE items SET value = 2";
 
     let (address, listener) = listener();
-    let (first_row_decoded_tx, first_row_decoded_rx) = oneshot::channel();
+    let (row_tx, mut row_rx) = mpsc::unbounded();
     thread::scope(|scope| {
         scope.spawn(|| {
             block_on(timeout(DEADLINE, async {
@@ -310,14 +319,16 @@ fn a_blocking_prepared_query_reports_a_server_error_after_decoding_a_row() {
                 peer.describe_value(Type::INT4, 4, 0).await;
                 peer.send(b'Z', b"I").await;
 
-                peer.read(b'B').await;
-                peer.execute_and_sync().await;
-                peer.send(b'2', b"").await;
-                peer.send(b'D', &int4_row(12)).await;
-                first_row_decoded_rx.await.unwrap();
-                peer.send(b'E', b"SERROR\0C22012\0Mdivision by zero\0\0")
-                    .await;
-                peer.send(b'Z', b"I").await;
+                for _ in 0..2 {
+                    peer.read(b'B').await;
+                    peer.execute_and_sync().await;
+                    peer.send(b'2', b"").await;
+                    peer.send(b'D', &int4_row(12)).await;
+                    row_rx.recv().await.unwrap();
+                    peer.send(b'E', b"SERROR\0C22012\0Mdivision by zero\0\0")
+                        .await;
+                    peer.send(b'Z', b"I").await;
+                }
                 peer.execute(NEXT_COMMAND.as_bytes(), b"UPDATE 2\0").await;
             }))
             .expect("the prepared query must report the error and allow the next command");
@@ -325,21 +336,33 @@ fn a_blocking_prepared_query_reports_a_server_error_after_decoding_a_row() {
 
         let mut client = connect_blocking(address);
         let statement = client.prepare::<()>(QUERY).unwrap();
-        let mut first_row_decoded_tx = Some(first_row_decoded_tx);
         let error = client
             .query_prepared(&statement, ())
             .decode(|row| {
                 let value = row.try_get::<i32>(0)?;
-                if let Some(sender) = first_row_decoded_tx.take() {
-                    assert_eq!(value, 12);
-                    sender.send(()).unwrap();
-                }
+                assert_eq!(value, 12);
+                row_tx.send(()).unwrap();
                 Ok(value)
             })
+            .unwrap()
+            .collect_all()
             .unwrap_err();
         assert!(
             matches!(error, QueryError::Request(RequestError::Database(error)) if error.code() == "22012")
         );
+
+        let mut rows = client
+            .query_prepared(&statement, ())
+            .decode_as::<(Int4,)>()
+            .unwrap();
+        assert_eq!(rows.next().unwrap().unwrap(), (12,));
+        row_tx.send(()).unwrap();
+        assert!(matches!(
+            rows.next(),
+            Some(Err(QueryError::Request(RequestError::Database(error)))) if error.code() == "22012"
+        ));
+        assert!(rows.next().is_none());
+        drop(rows);
         assert_eq!(client.execute::<()>(NEXT_COMMAND, ()).unwrap(), Some(2));
     });
 }

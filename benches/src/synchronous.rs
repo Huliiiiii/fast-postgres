@@ -15,7 +15,7 @@ use diesel::connection::SimpleConnection;
 use diesel::pg::PgConnection;
 use diesel::sql_types::Text;
 use fast_postgres::params::{Bool, Int4};
-use fast_postgres::{BlockingClient, StartupConfig};
+use fast_postgres::{StartupConfig, blocking};
 use postgres::types::Type;
 use xitca_postgres::{ExecuteBlocking, Statement};
 use zero_postgres::sync::Conn;
@@ -72,7 +72,7 @@ fn connect_fast_postgres_on<S: Read + Write>(
     database: &Database,
     socket: S,
     fixture: &[&str],
-) -> BlockingClient<S> {
+) -> blocking::Client<S> {
     let config = StartupConfig {
         user: database.user.clone(),
         database: database.name.clone(),
@@ -82,6 +82,8 @@ fn connect_fast_postgres_on<S: Read + Write>(
     let unix_socket = client
         .query::<()>(CHECK_TRANSPORT, ())
         .decode_as::<(Bool,)>()
+        .unwrap()
+        .collect_all()
         .unwrap();
     assert_transport(database, FAST_DRIVER, unix_socket[0].0);
     for sql in fixture {
@@ -93,7 +95,7 @@ fn connect_fast_postgres_on<S: Read + Write>(
 fn bench_fast_postgres_on<Q: ReadQuery>(
     bencher: &mut Bencher<'_>,
     row_count: i32,
-    mut client: BlockingClient<impl Read + Write>,
+    mut client: blocking::Client<impl Read + Write>,
 ) {
     let statement = client.prepare::<(Int4,)>(Q::SQL).unwrap();
 
@@ -101,6 +103,8 @@ fn bench_fast_postgres_on<Q: ReadQuery>(
         client
             .query_prepared(&statement, (parameter,))
             .decode_as::<Q::FastTypes>()
+            .unwrap()
+            .collect_all()
             .unwrap()
     });
 }

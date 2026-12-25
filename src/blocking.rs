@@ -1,41 +1,24 @@
-use std::future::Future;
 use std::io::{Read, Write};
 
-use futures_util::{Stream, StreamExt, TryStreamExt};
+use futures_util::StreamExt;
 
 use crate::RowTypes;
-use crate::client::{Client, PrepareError, Query, QueryError, Rows, Statement};
+use crate::client::{PrepareError, QueryError, RowDecoder, Statement, TypedDecoder};
 use crate::driver::BlockingDriver;
-use crate::error::{ExecuteError, SubmitError};
+use crate::error::{ExecuteError, RequestError, SubmitError};
 use crate::params::ParameterTypes;
 use crate::wire::{DecodeError, Row};
 
-async fn collect_rows<'a, T, F>(
-    query: impl Future<Output = Result<Rows<'a, F>, SubmitError>>,
-) -> Result<Vec<T>, QueryError>
-where
-    Rows<'a, F>: Stream<Item = Result<T, QueryError>>,
-{
-    let mut rows = query.await?;
-    let result = rows.by_ref().try_collect().await;
-    if result.is_err() {
-        // A row error can arrive before command completion.
-        // Wait for the command to finish before returning the error.
-        let _ = rows.discard().await;
-    }
-    result
-}
-
 /// A PostgreSQL client that runs one command at a time on a blocking transport.
-pub struct BlockingClient<S> {
-    client: Client,
+pub struct Client<S> {
+    client: crate::Client,
     driver: BlockingDriver<S>,
 }
 
-impl<S: Read + Write> BlockingClient<S> {
+impl<S: Read + Write> Client<S> {
     pub(crate) fn attach(transport: S) -> Self {
         let (handle, lease_generation, driver) = BlockingDriver::attach(transport);
-        let client = Client::new(handle, lease_generation);
+        let client = crate::Client::new(handle, lease_generation);
         Self { client, driver }
     }
 
@@ -73,8 +56,8 @@ impl<S: Read + Write> BlockingClient<S> {
         &'client mut self,
         sql: &'sql str,
         values: P::Values<'params>,
-    ) -> BlockingQuery<'client, 'sql, 'params, S, P> {
-        BlockingQuery {
+    ) -> Query<'client, 'sql, 'params, S, P> {
+        Query {
             driver: &mut self.driver,
             query: self.client.query::<P>(sql, values),
         }
@@ -85,8 +68,8 @@ impl<S: Read + Write> BlockingClient<S> {
         &'client mut self,
         statement: &'statement Statement<P>,
         values: P::Values<'params>,
-    ) -> BlockingQuery<'client, 'statement, 'params, S, P> {
-        BlockingQuery {
+    ) -> Query<'client, 'statement, 'params, S, P> {
+        Query {
             driver: &mut self.driver,
             query: self.client.query_prepared(statement, values),
         }
@@ -94,41 +77,118 @@ impl<S: Read + Write> BlockingClient<S> {
 }
 
 /// A query with typed parameters on a blocking client.
-#[must_use = "call decode or decode_as to execute the query"]
-pub struct BlockingQuery<'client, 'statement, 'params, S, P: ParameterTypes> {
+#[must_use = "call decode or decode_as to submit the query"]
+pub struct Query<'client, 'statement, 'params, S, P: ParameterTypes> {
     driver: &'client mut BlockingDriver<S>,
-    query: Query<'client, 'statement, 'params, P>,
+    query: crate::Query<'client, 'statement, 'params, P>,
 }
 
-impl<S: Read + Write, P: ParameterTypes> BlockingQuery<'_, '_, '_, S, P> {
-    /// Executes the query and returns the decoded rows after command completion.
-    pub fn decode<T, F>(self, decode: F) -> Result<Vec<T>, QueryError>
+impl<'client, S: Read + Write, P: ParameterTypes> Query<'client, '_, '_, S, P> {
+    /// Queues the query and returns an iterator that calls `decode` for each row.
+    pub fn decode<T, F>(self, decode: F) -> Result<Rows<'client, S, F>, SubmitError>
     where
         F: for<'row> FnMut(Row<'row>) -> Result<T, DecodeError>,
     {
-        self.driver.run(collect_rows(self.query.decode(decode)))
+        let rows = self.driver.run(self.query.decode(decode))?;
+        Ok(Rows {
+            rows,
+            driver: DriverGuard(self.driver),
+        })
     }
 
-    /// Executes the query and returns the decoded tuples after command completion.
+    /// Queues the query and returns an iterator of owned tuples.
     ///
-    /// Decodes each row into the owned tuple described by [`R`](RowTypes).
-    /// The markers in `R` must match the PostgreSQL types of the leading result columns in order.
-    /// Any remaining columns are ignored.
+    /// The types in `R` must match the leading result columns in order.
+    /// The iterator checks these types even for empty results and ignores any extra columns.
     ///
     /// ```no_run
     /// use std::io::{Read, Write};
     ///
-    /// use fast_postgres::{BlockingClient, QueryError, params::Int4};
+    /// use fast_postgres::{QueryError, blocking::Client, params::Int4};
     ///
-    /// fn query<S: Read + Write>(client: &mut BlockingClient<S>) -> Result<(), QueryError> {
+    /// fn query<S: Read + Write>(client: &mut Client<S>) -> Result<(), QueryError> {
     ///     let rows = client
     ///         .query::<(Int4,)>("SELECT $1, NULL::text", (42,))
     ///         .decode_as::<(Int4,)>()?;
-    ///     assert_eq!(rows, [(42,)]);
+    ///     assert_eq!(rows.collect_all()?, [(42,)]);
     ///     Ok(())
     /// }
     /// ```
-    pub fn decode_as<R: RowTypes>(self) -> Result<Vec<R::Values>, QueryError> {
-        self.driver.run(collect_rows(self.query.decode_as::<R>()))
+    pub fn decode_as<R: RowTypes>(self) -> Result<TypedRows<'client, S, R>, SubmitError> {
+        let rows = self.driver.run(self.query.decode_as::<R>())?;
+        Ok(Rows {
+            rows,
+            driver: DriverGuard(self.driver),
+        })
+    }
+}
+
+struct DriverGuard<'client, S>(&'client mut BlockingDriver<S>);
+
+// Keep the client borrowed until the row receiver is dropped.
+impl<S> Drop for DriverGuard<'_, S> {
+    fn drop(&mut self) {}
+}
+
+/// A blocking iterator over decoded rows.
+///
+/// Dropping the iterator before the first `next` leaves the query unsent.
+/// Iteration stops at the first error.
+/// If you stop early or decoding fails, call [`discard`](Self::discard) to check the command result.
+///
+/// The iterator borrows the client until it is consumed or dropped.
+///
+/// ```compile_fail,E0499
+/// use fast_postgres::{blocking::Client, params::Int4};
+///
+/// fn query(client: &mut Client<std::net::TcpStream>) {
+///     let mut rows = client.query::<()>("SELECT 1", ()).decode_as::<(Int4,)>().unwrap();
+///     let _ = rows.next();
+///     client.execute::<()>("SELECT 2", ()).unwrap();
+/// }
+/// ```
+#[must_use = "iterate over the rows or call collect_all or discard to run the query"]
+pub struct Rows<'client, S, D> {
+    rows: crate::Rows<'client, D>,
+    driver: DriverGuard<'client, S>,
+}
+
+pub type TypedRows<'client, S, R> = Rows<'client, S, TypedDecoder<R>>;
+
+impl<S: Read + Write, D> Rows<'_, S, D> {
+    /// Returns the row count after successful iteration.
+    ///
+    /// Returns `None` before completion, after an error, or if PostgreSQL reports no count.
+    pub fn rows_affected(&self) -> Option<u64> {
+        self.rows.rows_affected()
+    }
+
+    /// Discards unread rows without decoding them and waits for the command result.
+    ///
+    /// Returns the row count, if reported.
+    /// An error already returned by `next` is not repeated.
+    pub fn discard(self) -> Result<Option<u64>, RequestError> {
+        self.driver.0.run(self.rows.discard())
+    }
+}
+
+impl<S: Read + Write, D: RowDecoder> Rows<'_, S, D> {
+    /// Collects all remaining rows in order.
+    ///
+    /// If decoding fails, this discards remaining rows, waits for the command result, and returns the decoding error.
+    pub fn collect_all(mut self) -> Result<Vec<D::Output>, QueryError> {
+        let result = self.driver.0.run(self.rows.collect_remaining());
+        if result.is_err() {
+            let _ = self.discard();
+        }
+        result
+    }
+}
+
+impl<S: Read + Write, D: RowDecoder> Iterator for Rows<'_, S, D> {
+    type Item = Result<D::Output, QueryError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.driver.0.run(self.rows.next())
     }
 }

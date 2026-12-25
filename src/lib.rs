@@ -1,4 +1,4 @@
-mod blocking;
+pub mod blocking;
 mod client;
 mod connect;
 mod driver;
@@ -10,7 +10,6 @@ mod row_types;
 mod simd_text;
 mod wire;
 
-pub use blocking::{BlockingClient, BlockingQuery};
 pub use client::{
     Client, PrepareError, Query, QueryError, Rows, Statement, Transaction, TransactionError,
     TypedRows,

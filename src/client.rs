@@ -6,6 +6,7 @@ mod transaction;
 
 pub use query::Query;
 pub use rows::{QueryError, Rows, TypedRows};
+pub(crate) use rows::{RowDecoder, TypedDecoder};
 pub(crate) use statement::{NamedStatement, ParsedStatement, StatementHandle};
 pub use statement::{PrepareError, Statement};
 pub use transaction::{Transaction, TransactionError};

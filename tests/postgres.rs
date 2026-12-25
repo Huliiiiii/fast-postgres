@@ -12,7 +12,7 @@ use fast_postgres::params::{Array, Bytea, Int4, Nullable, ParameterType, Text};
 use fast_postgres::postgres_types::{Format, IsNull};
 use fast_postgres::{
     Config, DecodeErrorKind, Endpoint, Pool, PrepareError, QueryError, StartupConfig, Tls,
-    TransactionError,
+    TransactionError, blocking,
 };
 use futures_util::TryStreamExt;
 use smol::future::or;
@@ -39,6 +39,11 @@ fn fixture_port() -> u16 {
         .expect("FAST_POSTGRES_TEST_PORT is required")
         .parse()
         .unwrap()
+}
+
+fn connect_blocking() -> Result<blocking::Client<TcpStream>, Box<dyn std::error::Error>> {
+    let socket = TcpStream::connect(("127.0.0.1", fixture_port()))?;
+    Ok(startup_config().connect_blocking_on(socket)?)
 }
 
 fn config() -> Config {
@@ -312,16 +317,45 @@ fn a_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
 
 #[test]
 #[ignore = "requires a PostgreSQL fixture"]
+fn a_blocking_client_can_reuse_a_statement_after_dropping_or_discarding_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut client = connect_blocking()?;
+    let statement = client.prepare::<(Int4,)>("SELECT generate_series(1, $1)")?;
+
+    let mut rows = client
+        .query_prepared(&statement, (10000,))
+        .decode_as::<(Int4,)>()?;
+    assert_eq!(rows.next().transpose()?, Some((1,)));
+    drop(rows);
+
+    let mut rows = client
+        .query_prepared(&statement, (2000,))
+        .decode(|row| row.try_get::<String>(0))?;
+    assert!(
+        matches!(rows.next(), Some(Err(QueryError::Decode(error))) if error.kind() == DecodeErrorKind::TypeMismatch)
+    );
+    assert!(rows.next().is_none());
+    assert_eq!(rows.discard()?, Some(2000));
+
+    let mut rows = client
+        .query_prepared(&statement, (3,))
+        .decode(|row| row.try_get::<i32>(0))?;
+    assert_eq!(rows.by_ref().collect::<Result<Vec<_>, _>>()?, [1, 2, 3]);
+    assert_eq!(rows.rows_affected(), Some(3));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a PostgreSQL fixture"]
 fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
 -> Result<(), Box<dyn std::error::Error>> {
-    let port: u16 = std::env::var("FAST_POSTGRES_TEST_PORT")?.parse()?;
-    let socket = TcpStream::connect(("127.0.0.1", port))?;
-    let mut client = startup_config().connect_blocking_on(socket)?;
+    let mut client = connect_blocking()?;
     client.execute::<()>("BEGIN", ())?;
     let statement = client.prepare::<()>("SELECT 42::int4, NULL::text")?;
     let rows = client
         .query_prepared(&statement, ())
-        .decode_as::<(Int4,)>()?;
+        .decode_as::<(Int4,)>()?
+        .collect_all()?;
     assert_eq!(rows, [(42,)]);
     drop(statement);
 
@@ -339,7 +373,8 @@ fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_queryin
     client.execute::<()>("ROLLBACK", ())?;
     let rows = client
         .query::<()>("SELECT 43::int4, NULL::text", ())
-        .decode_as::<(Int4,)>()?;
+        .decode_as::<(Int4,)>()?
+        .collect_all()?;
     assert_eq!(rows, [(43,)]);
     Ok(())
 }
