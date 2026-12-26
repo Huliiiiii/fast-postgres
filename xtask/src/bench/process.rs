@@ -11,6 +11,8 @@ use tokio::time::timeout;
 pub(super) struct Measurement {
     pub(super) driver: String,
     pub(super) started_unix_ns: u128,
+    pub(super) client_user_cpu_ns: u64,
+    pub(super) client_system_cpu_ns: u64,
     pub(super) samples: Vec<u64>,
 }
 
@@ -21,11 +23,7 @@ pub(super) fn unix_time_ns() -> u128 {
         .as_nanos()
 }
 
-pub(super) async fn capture(
-    mut command: Command,
-    limit: Duration,
-    operation: &str,
-) -> Result<String> {
+pub(super) async fn capture(mut command: Command, operation: &str) -> Result<String> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -38,6 +36,7 @@ pub(super) async fn capture(
         .take()
         .expect("the child should have piped stdout");
     let mut output = Vec::new();
+    let limit = Duration::from_secs(300);
     let status = timeout(limit, async {
         stdout.read_to_end(&mut output).await?;
         child.wait().await
@@ -77,70 +76,56 @@ pub(super) fn harness_command(binary: &Path, env: &[(&str, String)]) -> Command 
     command
 }
 
-fn sample_command(binary: &Path, env: &[(&str, String)], name: &str, count: usize) -> Command {
-    let mut command = harness_command(binary, env);
-    command
-        .arg(format!(r"\A{}\z", regex::escape(name)))
-        .arg("--test")
-        .env("FAST_POSTGRES_BENCH_LATENCY_SAMPLES", count.to_string())
-        .env("FAST_POSTGRES_BENCH_RAW_SAMPLES", "1");
-    command
-}
-
-fn sample_elapsed(line: &str, name: &str) -> Result<u64> {
-    let mut fields = line.split(',');
-    let case = fields.nth(1).context("missing case in query sample")?;
-    ensure!(case == name, "received samples for {case}, expected {name}");
-    let elapsed = fields.nth(2).context("missing duration in query sample")?;
-    ensure!(
-        fields.next().is_none(),
-        "extra fields in query sample for {name}"
-    );
-    elapsed
-        .parse()
-        .with_context(|| format!("invalid sample duration for {name}: {elapsed:?}"))
-}
-
-fn query_samples(stdout: &str, name: &str, count: usize) -> Result<Vec<u64>> {
-    ensure!(
-        stdout.lines().filter(|line| *line == "Success").count() == 1,
-        "expected one successful case for {name}\n{stdout}"
-    );
-    let samples = stdout
-        .lines()
-        .filter(|line| line.starts_with("query_sample,"))
-        .map(|line| sample_elapsed(line, name))
+fn parse_timings(stdout: &str, name: &str, count: usize) -> Result<(u64, u64, Vec<u64>)> {
+    let mut lines = stdout.lines();
+    ensure!(lines.next() == Some(name), "expected samples for {name}");
+    let mut cpu_time = |mode: &str| -> Result<u64> {
+        lines
+            .next()
+            .with_context(|| format!("missing client {mode} CPU time for {name}"))?
+            .parse()
+            .with_context(|| format!("invalid client {mode} CPU time for {name}"))
+    };
+    let user = cpu_time("user")?;
+    let system = cpu_time("system")?;
+    let samples = lines
+        .map(|elapsed| {
+            elapsed
+                .parse()
+                .with_context(|| format!("invalid sample duration for {name}: {elapsed:?}"))
+        })
         .collect::<Result<Vec<_>>>()?;
     ensure!(
         samples.len() == count,
         "expected {count} samples for {name}, got {}",
         samples.len()
     );
-    Ok(samples)
+    Ok((user, system, samples))
 }
 
 pub(super) async fn measure_round(
     binary: &Path,
     env: &[(&str, String)],
+    suite: &str,
     names: &[(String, String)],
     sample_count: usize,
-    limit: Duration,
 ) -> Result<Vec<Measurement>> {
-    ensure!(sample_count > 0, "benchmark sample count must be positive");
-
     let mut measurements = Vec::with_capacity(names.len());
     for (driver, name) in names {
         let started_unix_ns = unix_time_ns();
-        let stdout = capture(
-            sample_command(binary, env, name, sample_count),
-            limit,
-            &format!("benchmark {name}"),
-        )
-        .await?;
+        let mut command = harness_command(binary, env);
+        command
+            .args(["sample", suite, name])
+            .arg(sample_count.to_string());
+        let stdout = capture(command, &format!("benchmark {name}")).await?;
+        let (client_user_cpu_ns, client_system_cpu_ns, samples) =
+            parse_timings(&stdout, name, sample_count)?;
         measurements.push(Measurement {
             driver: driver.clone(),
             started_unix_ns,
-            samples: query_samples(&stdout, name, sample_count)?,
+            client_user_cpu_ns,
+            client_system_cpu_ns,
+            samples,
         });
     }
     Ok(measurements)

@@ -6,9 +6,8 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
@@ -18,23 +17,6 @@ use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
-
-const ASYNC_DRIVERS: &[&str] = &[
-    "fast-postgres",
-    "zero-postgres",
-    "xitca-postgres",
-    "tokio-postgres",
-    "diesel-async",
-    "sqlx",
-];
-const SYNC_DRIVERS: &[&str] = &[
-    "fast-postgres-blocking",
-    "zero-postgres-sync",
-    "xitca-postgres-sync",
-    "postgres",
-    "diesel",
-    "libpq",
-];
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Suite {
@@ -62,10 +44,10 @@ pub(super) struct Args {
     /// Absolute path to the PostgreSQL Unix socket file.
     #[arg(long)]
     socket: Option<String>,
-    /// Match a regex against the entire workload/row-count name, including cases skipped by default.
+    /// Match a regex against workload/row-count or workload/mode/row-count, including cases skipped by default.
     #[arg(long)]
     case: Vec<String>,
-    /// Run only this driver key (repeatable).
+    /// Select one or more drivers.
     #[arg(long)]
     driver: Vec<String>,
     #[arg(long, default_value = "12")]
@@ -73,25 +55,9 @@ pub(super) struct Args {
     /// Queries per driver and round.
     #[arg(long, default_value = "500")]
     samples: NonZeroUsize,
-    /// Driver ordering seed.
-    #[arg(long, default_value = "1", allow_negative_numbers = true)]
-    seed: i64,
-    /// Maximum seconds per benchmark run.
-    #[arg(long, default_value = "180")]
-    timeout: NonZeroU64,
-    #[arg(long)]
-    without_diesel_async: bool,
 }
 
 impl Args {
-    fn feature(&self) -> Option<&'static str> {
-        match self.suite {
-            Suite::Sync => Some("diesel-sync"),
-            Suite::Queries if self.without_diesel_async => None,
-            Suite::Queries => Some("diesel-async"),
-        }
-    }
-
     fn harness_env(&self) -> Result<Vec<(&'static str, String)>> {
         let mut env = Vec::new();
         if let Some(url) = &self.url {
@@ -109,32 +75,7 @@ impl Args {
             );
             env.push(("FAST_POSTGRES_BENCH_SOCKET", socket.clone()));
         }
-        if matches!(self.suite, Suite::Sync) {
-            env.push(("FAST_POSTGRES_BENCH_SYNC", "1".to_owned()));
-        }
         Ok(env)
-    }
-
-    fn check_drivers(&self) -> Result<()> {
-        let drivers = match self.suite {
-            Suite::Queries => ASYNC_DRIVERS,
-            Suite::Sync => SYNC_DRIVERS,
-        };
-        let unavailable = self
-            .driver
-            .iter()
-            .map(String::as_str)
-            .filter(|driver| {
-                !drivers.contains(driver)
-                    || (*driver == "diesel-async" && self.without_diesel_async)
-            })
-            .collect::<BTreeSet<_>>();
-        ensure!(
-            unavailable.is_empty(),
-            "driver(s) unavailable for the selected suite and features: {}",
-            unavailable.into_iter().collect::<Vec<_>>().join(", ")
-        );
-        Ok(())
     }
 }
 
@@ -151,7 +92,7 @@ fn source_files(directory: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
         } else if entry
             .path()
             .extension()
-            .is_some_and(|extension| extension == "rs")
+            .is_some_and(|extension| extension == "rs" || extension == "sql")
         {
             paths.push(entry.path());
         }
@@ -192,7 +133,11 @@ fn source_hash(root: &Path) -> Result<String> {
     Ok(hex)
 }
 
-async fn build(root: &Path, feature: Option<&str>, timeout: Duration) -> Result<PathBuf> {
+async fn build(root: &Path, suite: Suite) -> Result<PathBuf> {
+    let feature = match suite {
+        Suite::Queries => "diesel-async",
+        Suite::Sync => "diesel-sync",
+    };
     let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     command
         .current_dir(root)
@@ -203,12 +148,10 @@ async fn build(root: &Path, feature: Option<&str>, timeout: Duration) -> Result<
             "--message-format=json",
             "--bench",
             "postgres",
-        ]);
-    if let Some(feature) = feature {
-        command.args(["--features", feature]);
-    }
+        ])
+        .args(["--features", feature]);
 
-    let output = capture(command, timeout, "build the postgres benchmark").await?;
+    let output = capture(command, "build the postgres benchmark").await?;
     for line in output.lines() {
         let message: Value = serde_json::from_str(line).context("read Cargo build output")?;
         if message["target"]["name"] == "postgres"
@@ -220,31 +163,48 @@ async fn build(root: &Path, feature: Option<&str>, timeout: Duration) -> Result<
     bail!("Cargo did not report the postgres benchmark executable")
 }
 
+struct RunPlan {
+    default_cases: BTreeMap<String, Vec<String>>,
+    cases: Vec<Case>,
+}
+
 async fn discover_cases(
     binary: &Path,
     env: &[(&str, String)],
     args: &Args,
     filters: &[Regex],
-    timeout: Duration,
-) -> Result<Vec<Case>> {
+) -> Result<RunPlan> {
     let mut command = harness_command(binary, env);
-    command.arg("--list");
-    let listing = capture(command, timeout, "list postgres benchmark cases").await?;
-    let listed_case = Regex::new(r"\A([^/]+)/([^/]+)/([0-9]+): benchmark\z")
-        .expect("the benchmark listing pattern is a valid regex");
+    command.args(["list", args.suite.name()]);
+    let listing = capture(command, "list postgres benchmark cases").await?;
+    let mut default_cases = BTreeMap::<String, Vec<String>>::new();
     let mut cases = Vec::<Case>::new();
     let mut available = BTreeSet::new();
     for line in listing.lines() {
-        let Some(captures) = listed_case.captures(line) else {
-            continue;
+        let fields = line.split('/').collect::<Vec<_>>();
+        let [workload, mode, driver, rows] = fields[..] else {
+            bail!("invalid benchmark case {line:?}");
         };
-        let (_, [workload, driver, rows]) = captures.extract();
-        let key = format!("{workload}/{rows}");
-        let name = key.strip_prefix("sync_").unwrap_or(&key);
+        let key = format!("{workload}/{mode}/{rows}");
+        let short = format!("{workload}/{rows}");
+        let default = !matches!(
+            short.strip_prefix("sync_").unwrap_or(&short),
+            "catalog_wide/0" | "wide_text/0"
+        );
+        if default {
+            default_cases
+                .entry(key.clone())
+                .or_default()
+                .push(driver.to_owned());
+        }
+
         let selected = if filters.is_empty() {
-            !matches!(name, "catalog_wide/0" | "wide_text/0")
+            default
         } else {
-            filters.iter().any(|filter| filter.is_match(name))
+            let matches = |name: &str| filters.iter().any(|filter| filter.is_match(name));
+            [short.as_str(), key.as_str()]
+                .into_iter()
+                .any(|name| matches(name) || name.strip_prefix("sync_").is_some_and(matches))
         };
         if !selected {
             continue;
@@ -260,8 +220,7 @@ async fn discover_cases(
             });
             cases.last_mut().expect("the matching case was just added")
         };
-        case.drivers
-            .insert(driver.to_owned(), format!("{workload}/{driver}/{rows}"));
+        case.drivers.insert(driver.to_owned(), line.to_owned());
     }
     ensure!(
         !cases.is_empty(),
@@ -288,7 +247,10 @@ async fn discover_cases(
         }
         cases.retain(|case| !case.drivers.is_empty());
     }
-    Ok(cases)
+    Ok(RunPlan {
+        default_cases,
+        cases,
+    })
 }
 
 fn create_run_directory(results: &Path, suite: Suite) -> Result<PathBuf> {
@@ -332,33 +294,28 @@ fn client_cpu_affinity() -> Option<Vec<usize>> {
     None
 }
 
-async fn host_description(timeout: Duration) -> String {
+async fn host_description() -> String {
     let mut command = Command::new("uname");
     command.arg("-smr");
-    match capture(command, timeout, "read the client platform").await {
+    match capture(command, "read the client platform").await {
         Ok(output) => output.trim().to_owned(),
         Err(_) => format!("{}-{}", env::consts::ARCH, env::consts::OS),
     }
 }
 
-async fn server_settings(
+async fn prepare_database(
     binary: &Path,
     env: &[(&str, String)],
-    timeout: Duration,
 ) -> Result<BTreeMap<String, String>> {
     let mut command = harness_command(binary, env);
-    command
-        .env("FAST_POSTGRES_BENCH_SERVER_METADATA", "1")
-        .arg("--test");
-    let output = capture(command, timeout, "read PostgreSQL settings").await?;
+    command.arg("prepare");
+    let output = capture(command, "prepare the PostgreSQL benchmark database").await?;
     let mut settings = BTreeMap::new();
     for line in output.lines() {
-        if let Some(setting) = line.strip_prefix("server_setting,") {
-            let (name, value) = setting
-                .split_once(',')
-                .context("invalid PostgreSQL setting record")?;
-            settings.insert(name.to_owned(), value.to_owned());
-        }
+        let (name, value) = line
+            .split_once(',')
+            .context("invalid PostgreSQL setting record")?;
+        settings.insert(name.to_owned(), value.to_owned());
     }
     Ok(settings)
 }
@@ -401,7 +358,6 @@ fn publish_latest(results: &Path, output: &Path) -> Result<()> {
 
 pub(super) fn run(args: Args) -> Result<()> {
     let env = args.harness_env()?;
-    args.check_drivers()?;
     let filters = args
         .case
         .iter()
@@ -420,20 +376,23 @@ async fn run_bench(args: Args, env: Vec<(&str, String)>, filters: Vec<Regex>) ->
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask is a subdirectory of the repository");
-    let timeout = Duration::from_secs(args.timeout.get());
     let transport = if args.socket.is_some() { "unix" } else { "tcp" };
     let digest = source_hash(root)?;
-    let binary = build(root, args.feature(), timeout).await?;
-    let cases = discover_cases(&binary, &env, &args, &filters, timeout).await?;
+    let binary = build(root, args.suite).await?;
+    let RunPlan {
+        default_cases,
+        cases,
+    } = discover_cases(&binary, &env, &args, &filters).await?;
+
+    let settings = prepare_database(&binary, &env).await?;
 
     let results = root.join("benches/results");
     let output = create_run_directory(&results, args.suite)?;
     let started = unix_time_ns();
-    let host = host_description(timeout).await;
+    let host = host_description().await;
     let mut command = Command::new("rustc");
     command.arg("-V");
-    let rustc = capture(command, timeout, "read the Rust compiler version").await?;
-    let settings = server_settings(&binary, &env, timeout).await?;
+    let rustc = capture(command, "read the Rust compiler version").await?;
     let mut metadata = json!({
         "arguments": {
             "suite": args.suite.name(),
@@ -443,9 +402,6 @@ async fn run_bench(args: Args, env: Vec<(&str, String)>, filters: Vec<Regex>) ->
             "driver": args.driver,
             "rounds": args.rounds.get(),
             "samples": args.samples.get(),
-            "seed": args.seed,
-            "timeout": args.timeout.get(),
-            "without_diesel_async": args.without_diesel_async,
             "output": output,
         },
         "started_unix_ns": started,
@@ -457,7 +413,7 @@ async fn run_bench(args: Args, env: Vec<(&str, String)>, filters: Vec<Regex>) ->
     });
     write_metadata(&output, &metadata)?;
 
-    let mut randomizer = StdRng::seed_from_u64(args.seed.unsigned_abs());
+    let mut randomizer = StdRng::seed_from_u64(1);
     let mut raw = csv::WriterBuilder::new()
         .terminator(csv::Terminator::CRLF)
         .from_path(output.join("samples.csv"))?;
@@ -491,7 +447,7 @@ async fn run_bench(args: Args, env: Vec<(&str, String)>, filters: Vec<Regex>) ->
             );
 
             let measurements =
-                measure_round(&binary, &env, &names, args.samples.get(), timeout).await?;
+                measure_round(&binary, &env, args.suite.name(), &names, args.samples.get()).await?;
             for (position, (measurement, (_, name))) in
                 measurements.into_iter().zip(&names).enumerate()
             {
@@ -522,6 +478,9 @@ async fn run_bench(args: Args, env: Vec<(&str, String)>, filters: Vec<Regex>) ->
                         "position": position + 1,
                         "started_unix_ns": measurement.started_unix_ns,
                         "samples": count,
+                        "client_user_cpu_ns": measurement.client_user_cpu_ns,
+                        "client_system_cpu_ns": measurement.client_system_cpu_ns,
+                        "client_cpu_ns": measurement.client_user_cpu_ns + measurement.client_system_cpu_ns,
                         "mean_ns": total as f64 / count as f64,
                         "p50_ns": percentile(0.50),
                         "p95_ns": percentile(0.95),
@@ -534,6 +493,7 @@ async fn run_bench(args: Args, env: Vec<(&str, String)>, filters: Vec<Regex>) ->
     raw.flush()?;
     stats.flush()?;
 
+    metadata["default_cases"] = json!(default_cases);
     metadata["source_unchanged_during_run"] = json!(digest == source_hash(root)?);
     write_metadata(&output, &metadata)?;
     publish_latest(&results, &output)

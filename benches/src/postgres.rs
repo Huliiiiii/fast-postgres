@@ -1,3 +1,19 @@
+// Expand the consumer at the call site so timed streams have no validation branch.
+macro_rules! check_stream {
+    ($query_type:ty, $row_count:expr, |$parameter:ident, $consume:ident| $stream:block) => {{
+        let $parameter = $row_count;
+        let mut position = 0;
+        {
+            let $consume = &mut |row: <$query_type as ReadQuery>::Row| {
+                position += 1;
+                assert_eq!(row, <$query_type>::expected_row(position), "row {position}");
+            };
+            $stream
+        }
+        assert_eq!(position, $row_count, "streamed row count");
+    }};
+}
+
 mod database;
 mod diesel_driver;
 mod fixtures;
@@ -13,28 +29,25 @@ mod synchronous;
 use std::env;
 use std::future::IntoFuture;
 use std::hint::black_box;
-use std::time::{Duration, Instant};
+use std::num::NonZeroUsize;
 
-use criterion::measurement::WallTime;
-use criterion::{
-    Bencher, BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
-};
-use fast_postgres::params::{Bool, Int4, ParameterTypes};
-use futures_util::{StreamExt, TryStreamExt};
+use fast_postgres::params::{Bool, Int4};
+use futures_util::TryStreamExt;
 use mimalloc::MiMalloc;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{ConnectOptions, Executor, Statement as _};
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Builder;
 use xitca_postgres::Execute;
 use xitca_postgres::iter::AsyncLendingIterator;
 
 use database::Database;
-use latency::AsyncBatches;
+use latency::{Action, Timings, Workload, measure_queries};
 use reads::{CatalogNarrow, CatalogWide, ReadQuery, RentalHistory, WideText};
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: MiMalloc = MiMalloc;
 
+const FORCE_GENERIC_PLAN: &str = "SET plan_cache_mode = force_generic_plan";
 const CHECK_TRANSPORT: &str = "SELECT inet_client_addr() IS NULL AS unix_socket";
 
 fn assert_transport(database: &Database, driver: &str, unix_socket: bool) {
@@ -45,11 +58,9 @@ fn assert_transport(database: &Database, driver: &str, unix_socket: bool) {
     );
 }
 
-async fn prepare_fast_postgres<P: ParameterTypes>(
+async fn prepare_fast_postgres<Q: ReadQuery>(
     database: &Database,
-    sql: &str,
-    setup: &[&str],
-) -> (fast_postgres::Client, fast_postgres::Statement<P>) {
+) -> (fast_postgres::Client, fast_postgres::Statement<(Int4,)>) {
     let client = database.connect_fast().await.unwrap();
     let mut rows = client
         .query::<()>(CHECK_TRANSPORT, ())
@@ -59,30 +70,26 @@ async fn prepare_fast_postgres<P: ParameterTypes>(
     let (unix_socket,) = rows.try_next().await.unwrap().unwrap();
     rows.discard().await.unwrap();
     assert_transport(database, "fast-postgres", unix_socket);
-    for &command in setup {
-        client.execute::<()>(command, ()).await.unwrap();
-    }
-    let statement = client.prepare::<P>(sql).await.unwrap();
+    client.execute::<()>(FORCE_GENERIC_PLAN, ()).await.unwrap();
+    let statement = client.prepare::<(Int4,)>(Q::SQL).await.unwrap();
     (client, statement)
 }
 
-async fn prepare_tokio_postgres(
+async fn prepare_tokio_postgres<Q: ReadQuery>(
     database: &Database,
-    sql: &str,
-    setup: &[&str],
-    parameter_type: tokio_postgres::types::Type,
 ) -> (tokio_postgres::Client, tokio_postgres::Statement) {
     let client = database.connect_tokio().await.unwrap();
     let row = client.query_one(CHECK_TRANSPORT, &[]).await.unwrap();
     assert_transport(database, "tokio-postgres", row.get(0));
-    for &command in setup {
-        client.batch_execute(command).await.unwrap();
-    }
-    let statement = client.prepare_typed(sql, &[parameter_type]).await.unwrap();
+    client.batch_execute(FORCE_GENERIC_PLAN).await.unwrap();
+    let statement = client
+        .prepare_typed(Q::SQL, &[tokio_postgres::types::Type::INT4])
+        .await
+        .unwrap();
     (client, statement)
 }
 
-async fn connect_xitca_postgres(database: &Database, setup: &[&str]) -> xitca_postgres::Client {
+async fn connect_xitca_postgres(database: &Database) -> xitca_postgres::Client {
     let mut config = xitca_postgres::Config::new();
     if let Some(path) = database.socket_path() {
         config.host_path(path);
@@ -112,35 +119,27 @@ async fn connect_xitca_postgres(database: &Database, setup: &[&str]) -> xitca_po
         assert_transport(database, "xitca-postgres", unix_socket);
         assert!(rows.try_next().await.unwrap().is_none());
     }
-    for &sql in setup {
-        sql.execute(&client).await.unwrap();
-    }
+    FORCE_GENERIC_PLAN.execute(&client).await.unwrap();
     client
 }
 
-async fn prepare_xitca_postgres<'a>(
-    client: &'a xitca_postgres::Client,
-    sql: &str,
-    parameter_type: xitca_postgres::types::Type,
-) -> xitca_postgres::statement::StatementGuarded<'a, xitca_postgres::Client> {
-    xitca_postgres::Statement::named(sql, &[parameter_type])
+async fn prepare_xitca_postgres<Q: ReadQuery>(
+    client: &xitca_postgres::Client,
+) -> xitca_postgres::statement::StatementGuarded<'_, xitca_postgres::Client> {
+    xitca_postgres::Statement::named(Q::SQL, &[xitca_postgres::types::Type::INT4])
         .execute(client)
         .await
         .unwrap()
 }
 
-async fn prepare_zero_postgres(
+async fn prepare_zero_postgres<Q: ReadQuery>(
     database: &Database,
-    sql: &str,
-    setup: &[&str],
 ) -> (zero_postgres::tokio::Conn, zero_postgres::PreparedStatement) {
     let mut client = database.connect_zero().await.unwrap();
     let (unix_socket,) = client.query_first(CHECK_TRANSPORT).await.unwrap().unwrap();
     assert_transport(database, "zero-postgres", unix_socket);
-    for &command in setup {
-        client.query_drop(command).await.unwrap();
-    }
-    let statement = client.prepare(sql).await.unwrap();
+    client.query_drop(FORCE_GENERIC_PLAN).await.unwrap();
+    let statement = client.prepare(Q::SQL).await.unwrap();
     (client, statement)
 }
 
@@ -173,9 +172,7 @@ async fn prepare_sqlx<Q: ReadQuery>(
     driver: &str,
 ) -> (sqlx::PgConnection, sqlx::postgres::PgStatement) {
     let mut client = connect_sqlx(database, driver).await;
-    for &sql in Q::fixture() {
-        client.execute(sql).await.unwrap();
-    }
+    client.execute(FORCE_GENERIC_PLAN).await.unwrap();
     let statement = client
         .prepare(sqlx::SqlStr::from_static(Q::SQL))
         .await
@@ -183,272 +180,308 @@ async fn prepare_sqlx<Q: ReadQuery>(
     (client, statement)
 }
 
-macro_rules! measure_reads {
-    ($query_type:ty, $batches:expr, $row_count:expr, async |$parameter:ident| $query:block) => {{
-        let mut batches = $batches;
-        let row_count = $row_count;
-        let expected: Vec<_> = (1..=row_count).map(<$query_type>::expected_row).collect();
-        let query = &mut async |$parameter| -> Vec<<$query_type as ReadQuery>::Row> { $query };
-        assert_eq!(
-            query(row_count).await,
-            expected,
-            "{} with {row_count} rows",
-            <$query_type>::NAME,
-        );
-        drop(expected);
+#[cfg(feature = "diesel-async")]
+async fn prepare_diesel<Q: ReadQuery>(database: &Database) -> diesel_async::AsyncPgConnection {
+    let mut connection = diesel_driver::connect(database).await;
+    Q::load_diesel_async(&mut connection, 0).await;
+    diesel_driver::assert_cached_statement(&mut connection, Q::SQL, "integer").await;
+    connection
+}
 
-        let measure_query = &mut async || {
-            let start = Instant::now();
-            let rows = black_box(query(black_box(row_count)).await);
-            let elapsed = start.elapsed();
-            drop(rows);
-            elapsed
+macro_rules! measure_stream {
+    ($query_type:ty, $count:ident, $row_count:ident,
+     async |$parameter:ident, $consume:ident| $stream:block) => {{
+        check_stream!($query_type, $row_count, |$parameter, $consume| $stream);
+        let query = &mut async |$parameter: i32| {
+            let $consume = &mut |row: <$query_type as ReadQuery>::Row| {
+                black_box(row);
+            };
+            $stream
         };
-
-        latency::record_async_samples!(batches, measure_query().await);
-        while let Some((iterations, result)) = batches.iterations.recv().await {
-            let mut elapsed = Duration::ZERO;
-            for _ in 0..iterations {
-                elapsed += measure_query().await;
-            }
-            result.send(elapsed).unwrap();
-        }
+        measure_queries!($count, query(black_box($row_count)).await)
     }};
 }
 
-fn benchmark_client(
-    group: &mut BenchmarkGroup<'_, WallTime>,
-    client: &str,
-    row_counts: &[i32],
-    mut benchmark: impl FnMut(&mut Bencher<'_>, i32),
-) {
-    for &row_count in row_counts {
-        group.bench_with_input(
-            BenchmarkId::new(client, row_count),
-            &row_count,
-            |bencher, &row_count| benchmark(bencher, row_count),
+macro_rules! measure_collect_all {
+    ($query_type:ty, $count:ident, $row_count:ident, async |$parameter:ident| $collect:block) => {{
+        let query =
+            &mut async |$parameter: i32| -> Vec<<$query_type as ReadQuery>::Row> { $collect };
+        assert_eq!(
+            query($row_count).await,
+            (1..=$row_count)
+                .map(<$query_type>::expected_row)
+                .collect::<Vec<_>>(),
+            "{} with {} rows",
+            <$query_type>::NAME,
+            $row_count,
         );
-    }
+        measure_queries!($count, query(black_box($row_count)).await)
+    }};
 }
 
-fn benchmark_async_client<Q: ReadQuery, F>(
-    group: &mut BenchmarkGroup<'_, WallTime>,
-    runtime: &Runtime,
-    database: &Database,
-    driver: &str,
-    mut benchmark: impl FnMut(Database, AsyncBatches, i32) -> F,
-) where
-    F: Future<Output = ()> + Send + 'static,
-{
-    benchmark_client(group, driver, Q::ROW_COUNTS, |bencher, row_count| {
-        latency::benchmark_async(bencher, runtime, Q::NAME, driver, row_count, |batches| {
-            benchmark(database.clone(), batches, row_count)
-        });
-    });
+async fn stream_decode_as<Q: ReadQuery>(
+    database: Database,
+    row_count: i32,
+    count: usize,
+) -> Timings {
+    let (client, statement) = prepare_fast_postgres::<Q>(&database).await;
+    measure_stream!(Q, count, row_count, async |parameter, consume| {
+        let mut rows = client
+            .query_prepared(&statement, (parameter,))
+            .decode_as::<Q::FastTypes>()
+            .await
+            .unwrap();
+        while let Some(row) = rows.try_next().await.unwrap() {
+            consume(row);
+        }
+    })
 }
 
-#[cfg(feature = "diesel-async")]
-fn benchmark_diesel<Q: ReadQuery>(
-    group: &mut BenchmarkGroup<'_, WallTime>,
-    runtime: &Runtime,
-    database: &Database,
-) {
-    benchmark_async_client::<Q, _>(
-        group,
-        runtime,
-        database,
-        "diesel-async",
-        |database, batches, row_count| async move {
-            let mut connection = diesel_driver::connect(&database, Q::fixture()).await;
-            Q::load_diesel_async(&mut connection, row_count).await;
-            diesel_driver::assert_cached_statement(&mut connection, Q::SQL, "integer").await;
-
-            measure_reads!(Q, batches, row_count, async |parameter| {
-                Q::load_diesel_async(&mut connection, parameter).await
-            });
-        },
-    );
-}
-
-fn benchmark_fast_result<Q: ReadQuery>(
-    group: &mut BenchmarkGroup<'_, WallTime>,
-    database: &Database,
-    runtime: &Runtime,
-) {
-    benchmark_async_client::<Q, _>(
-        group,
-        runtime,
-        database,
-        "fast-postgres",
-        |database, batches, row_count| async move {
-            let (client, statement) =
-                prepare_fast_postgres::<(Int4,)>(&database, Q::SQL, Q::fixture()).await;
-            measure_reads!(Q, batches, row_count, async |parameter| {
-                client
-                    .query_prepared(&statement, (parameter,))
-                    .decode_as::<Q::FastTypes>()
-                    .await
-                    .unwrap()
-                    .try_collect()
-                    .await
-                    .unwrap()
-            });
-        },
-    );
-}
-
-fn benchmark_sqlx_result<Q: ReadQuery>(
-    group: &mut BenchmarkGroup<'_, WallTime>,
-    database: &Database,
-    runtime: &Runtime,
-) {
-    let driver = "sqlx";
-    benchmark_async_client::<Q, _>(
-        group,
-        runtime,
-        database,
-        driver,
-        |database, batches, row_count| async move {
-            let (mut client, statement) = prepare_sqlx::<Q>(&database, driver).await;
-            measure_reads!(Q, batches, row_count, async |parameter| {
-                statement
-                    .query()
-                    .bind(parameter)
-                    .fetch(&mut client)
-                    .map(|row| row.and_then(Q::decode_sqlx))
-                    .try_collect()
-                    .await
-                    .unwrap()
-            });
-        },
-    );
+async fn collect_decode_as<Q: ReadQuery>(
+    database: Database,
+    row_count: i32,
+    count: usize,
+) -> Timings {
+    let (client, statement) = prepare_fast_postgres::<Q>(&database).await;
+    measure_collect_all!(Q, count, row_count, async |parameter| {
+        client
+            .query_prepared(&statement, (parameter,))
+            .decode_as::<Q::FastTypes>()
+            .await
+            .unwrap()
+            .collect_all()
+            .await
+            .unwrap()
+    })
 }
 
 fn benchmark_workload<Q: ReadQuery>(
-    criterion: &mut Criterion,
+    action: &mut Action,
     database: &Database,
-    runtime: &Runtime,
-) {
-    let mut group = criterion.benchmark_group(Q::NAME);
-    group.throughput(Throughput::Elements(1));
+    suite: &str,
+) -> database::BenchResult<()> {
+    match suite {
+        "queries" => {}
+        #[cfg(feature = "diesel-sync")]
+        "sync" => {
+            let mut workload = Workload {
+                name: Q::SYNC_NAME,
+                rows: Q::ROW_COUNTS,
+                action,
+            };
+            synchronous::benchmark::<Q>(&mut workload, database);
+            return Ok(());
+        }
+        _ => return Err(format!("unavailable benchmark suite {suite}").into()),
+    }
 
-    benchmark_fast_result::<Q>(&mut group, database, runtime);
+    let mut workload = Workload {
+        name: Q::NAME,
+        rows: Q::ROW_COUNTS,
+        action,
+    };
+    workload.async_case(database, "stream/fast-postgres", stream_decode_as::<Q>);
+    workload.async_case(database, "collect/fast-postgres", collect_decode_as::<Q>);
 
-    benchmark_async_client::<Q, _>(
-        &mut group,
-        runtime,
+    workload.async_case(
         database,
-        "tokio-postgres",
-        |database, batches, row_count| async move {
-            let (client, statement) = prepare_tokio_postgres(
-                &database,
-                Q::SQL,
-                Q::fixture(),
-                tokio_postgres::types::Type::INT4,
-            )
-            .await;
-
-            measure_reads!(Q, batches, row_count, async |parameter| {
+        "stream/tokio-postgres",
+        |database, row_count, count| async move {
+            let (client, statement) = prepare_tokio_postgres::<Q>(&database).await;
+            measure_stream!(Q, count, row_count, async |parameter, consume| {
+                let rows = client.query_raw(&statement, [parameter]).await.unwrap();
+                let mut rows = std::pin::pin!(rows);
+                while let Some(row) = rows.try_next().await.unwrap() {
+                    consume(Q::decode_postgres(row));
+                }
+            })
+        },
+    );
+    workload.async_case(
+        database,
+        "collect/tokio-postgres",
+        |database, row_count, count| async move {
+            let (client, statement) = prepare_tokio_postgres::<Q>(&database).await;
+            measure_collect_all!(Q, count, row_count, async |parameter| {
                 client
-                    .query_raw(&statement, [parameter])
+                    .query(&statement, &[&parameter])
                     .await
                     .unwrap()
-                    .map_ok(Q::decode_postgres)
-                    .try_collect()
-                    .await
-                    .unwrap()
-            });
+                    .into_iter()
+                    .map(Q::decode_postgres)
+                    .collect()
+            })
         },
     );
 
-    benchmark_async_client::<Q, _>(
-        &mut group,
-        runtime,
+    workload.async_case(
         database,
-        "xitca-postgres",
-        |database, batches, row_count| async move {
-            let client = connect_xitca_postgres(&database, Q::fixture()).await;
-            let statement =
-                prepare_xitca_postgres(&client, Q::SQL, xitca_postgres::types::Type::INT4).await;
-
-            measure_reads!(Q, batches, row_count, async |parameter| {
+        "stream/xitca-postgres",
+        |database, row_count, count| async move {
+            let client = connect_xitca_postgres(&database).await;
+            let statement = prepare_xitca_postgres::<Q>(&client).await;
+            measure_stream!(Q, count, row_count, async |parameter, consume| {
+                let mut rows = statement.bind([parameter]).query(&client).await.unwrap();
+                while let Some(row) = rows.try_next().await.unwrap() {
+                    consume(Q::decode_xitca(row));
+                }
+            })
+        },
+    );
+    workload.async_case(
+        database,
+        "collect/xitca-postgres",
+        |database, row_count, count| async move {
+            let client = connect_xitca_postgres(&database).await;
+            let statement = prepare_xitca_postgres::<Q>(&client).await;
+            measure_collect_all!(Q, count, row_count, async |parameter| {
                 let mut rows = statement.bind([parameter]).query(&client).await.unwrap();
                 let mut result = Vec::new();
                 while let Some(row) = rows.try_next().await.unwrap() {
                     result.push(Q::decode_xitca(row));
                 }
                 result
-            });
+            })
         },
     );
 
-    benchmark_async_client::<Q, _>(
-        &mut group,
-        runtime,
+    workload.async_case(
         database,
-        "zero-postgres",
-        |database, batches, row_count| async move {
-            let (mut client, statement) =
-                prepare_zero_postgres(&database, Q::SQL, Q::fixture()).await;
-
-            measure_reads!(Q, batches, row_count, async |parameter| {
+        "stream/zero-postgres",
+        |database, row_count, count| async move {
+            let (mut client, statement) = prepare_zero_postgres::<Q>(&database).await;
+            measure_stream!(Q, count, row_count, async |parameter, consume| {
+                client
+                    .exec_foreach(&statement, (parameter,), |row| {
+                        consume(row);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            })
+        },
+    );
+    workload.async_case(
+        database,
+        "collect/zero-postgres",
+        |database, row_count, count| async move {
+            let (mut client, statement) = prepare_zero_postgres::<Q>(&database).await;
+            measure_collect_all!(Q, count, row_count, async |parameter| {
                 client.exec_collect(&statement, (parameter,)).await.unwrap()
-            });
+            })
         },
     );
 
-    benchmark_sqlx_result::<Q>(&mut group, database, runtime);
+    workload.async_case(
+        database,
+        "stream/sqlx",
+        |database, row_count, count| async move {
+            let (mut client, statement) = prepare_sqlx::<Q>(&database, "sqlx").await;
+            measure_stream!(Q, count, row_count, async |parameter, consume| {
+                let mut rows = statement
+                    .query()
+                    .bind(parameter)
+                    .try_map(Q::decode_sqlx)
+                    .fetch(&mut client);
+                while let Some(row) = rows.try_next().await.unwrap() {
+                    consume(row);
+                }
+            })
+        },
+    );
+    workload.async_case(
+        database,
+        "collect/sqlx",
+        |database, row_count, count| async move {
+            let (mut client, statement) = prepare_sqlx::<Q>(&database, "sqlx").await;
+            measure_collect_all!(Q, count, row_count, async |parameter| {
+                statement
+                    .query()
+                    .bind(parameter)
+                    .try_map(Q::decode_sqlx)
+                    .fetch_all(&mut client)
+                    .await
+                    .unwrap()
+            })
+        },
+    );
 
     #[cfg(feature = "diesel-async")]
-    benchmark_diesel::<Q>(&mut group, runtime, database);
-
-    group.finish();
+    {
+        workload.async_case(
+            database,
+            "stream/diesel-async",
+            |database, row_count, count| async move {
+                let mut connection = prepare_diesel::<Q>(&database).await;
+                measure_stream!(Q, count, row_count, async |parameter, consume| {
+                    Q::stream_diesel_async(&mut connection, parameter, consume).await;
+                })
+            },
+        );
+        workload.async_case(
+            database,
+            "collect/diesel-async",
+            |database, row_count, count| async move {
+                let mut connection = prepare_diesel::<Q>(&database).await;
+                measure_collect_all!(Q, count, row_count, async |parameter| {
+                    Q::load_diesel_async(&mut connection, parameter).await
+                })
+            },
+        );
+    }
+    Ok(())
 }
 
-fn bench_postgres(criterion: &mut Criterion) {
-    latency::check_mode();
-    let database = Database::from_env().unwrap();
-    let server_metadata = env::var_os("FAST_POSTGRES_BENCH_SERVER_METADATA").is_some();
-    #[cfg(feature = "diesel-sync")]
-    if !server_metadata && env::var_os("FAST_POSTGRES_BENCH_SYNC").is_some() {
-        synchronous::benchmark(criterion, &database);
-        return;
-    }
-    let runtime = Builder::new_multi_thread()
-        .worker_threads(8)
-        .enable_all()
-        .build()
+async fn print_server_settings(client: &tokio_postgres::Client) {
+    client.batch_execute(FORCE_GENERIC_PLAN).await.unwrap();
+    let rows = client
+        .query(
+            "SELECT name, setting FROM pg_catalog.pg_settings WHERE name IN (
+                 'server_version', 'shared_buffers', 'jit', 'plan_cache_mode',
+                 'fsync', 'synchronous_commit', 'checkpoint_timeout', 'max_wal_size'
+             ) ORDER BY name",
+            &[],
+        )
+        .await
         .unwrap();
-    if server_metadata {
-        runtime.block_on(async {
-            let client = database.connect_tokio().await.unwrap();
-            client
-                .batch_execute(fixtures::FORCE_GENERIC_PLAN)
-                .await
-                .unwrap();
-            let rows = client
-                .query(
-                    "SELECT name, setting FROM pg_settings WHERE name IN (
-                         'server_version', 'shared_buffers', 'jit', 'plan_cache_mode',
-                         'fsync', 'synchronous_commit', 'checkpoint_timeout', 'max_wal_size'
-                     ) ORDER BY name",
-                    &[],
-                )
-                .await
-                .unwrap();
-            for row in rows {
-                let name: &str = row.get(0);
-                let value: &str = row.get(1);
-                println!("server_setting,{name},{value}");
-            }
-        });
-        return;
+    for row in rows {
+        let name: &str = row.get(0);
+        let value: &str = row.get(1);
+        println!("{name},{value}");
     }
-    benchmark_workload::<RentalHistory>(criterion, &database, &runtime);
-    benchmark_workload::<CatalogNarrow>(criterion, &database, &runtime);
-    benchmark_workload::<CatalogWide>(criterion, &database, &runtime);
-    benchmark_workload::<WideText>(criterion, &database, &runtime);
 }
 
-criterion_group!(benches, bench_postgres);
-criterion_main!(benches);
+fn main() -> database::BenchResult<()> {
+    let database = Database::from_env()?;
+    let args: Vec<_> = env::args().skip(1).collect();
+    let (suite, mut action) = match args.as_slice() {
+        [command] if command == "prepare" => {
+            return Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let mut client = database.connect_tokio().await?;
+                    fixtures::prepare(&mut client).await?;
+                    print_server_settings(&client).await;
+                    Ok(())
+                });
+        }
+        [command, suite] if command == "list" => (suite, Action::List),
+        [command, suite, name, count] if command == "sample" => (
+            suite,
+            Action::Sample {
+                name: name.clone(),
+                count: count.parse::<NonZeroUsize>()?.get(),
+                timings: None,
+            },
+        ),
+        _ => return Err("run benchmarks with cargo x bench".into()),
+    };
+
+    benchmark_workload::<RentalHistory>(&mut action, &database, suite)?;
+    benchmark_workload::<CatalogNarrow>(&mut action, &database, suite)?;
+    benchmark_workload::<CatalogWide>(&mut action, &database, suite)?;
+    benchmark_workload::<WideText>(&mut action, &database, suite)?;
+    action.write_samples();
+    Ok(())
+}

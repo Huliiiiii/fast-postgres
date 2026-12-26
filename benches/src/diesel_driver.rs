@@ -72,11 +72,11 @@ mod asynchronous {
 
     use super::prepared::{CHECK_PREPARED, PreparedCount, PreparedQuery, Transport};
     use crate::reads::ReadQuery;
-    use crate::{CHECK_TRANSPORT, Database, assert_transport};
+    use crate::{CHECK_TRANSPORT, Database, FORCE_GENERIC_PLAN, assert_transport};
 
     impl<Q: ReadQuery> RunQueryDsl<AsyncPgConnection> for PreparedQuery<Q> {}
 
-    pub async fn connect(database: &Database, fixture: &[&str]) -> AsyncPgConnection {
+    pub async fn connect(database: &Database) -> AsyncPgConnection {
         let client = database.connect_tokio().await.unwrap();
         let mut connection = AsyncPgConnection::try_from(client).await.unwrap();
         let transport = diesel::sql_query(CHECK_TRANSPORT)
@@ -84,9 +84,7 @@ mod asynchronous {
             .await
             .unwrap();
         assert_transport(database, "diesel-async", transport.unix_socket);
-        for query in fixture {
-            connection.batch_execute(query).await.unwrap();
-        }
+        connection.batch_execute(FORCE_GENERIC_PLAN).await.unwrap();
         connection
     }
 

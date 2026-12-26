@@ -44,9 +44,8 @@ pub(super) trait ReadQuery: Sized + 'static {
     const SQL: &'static str;
     #[cfg(any(feature = "diesel-async", feature = "diesel-sync"))]
     const SQL_PARTS: (&'static str, &'static str);
-    const ROW_COUNTS: &'static [i32] = &[0, 1, 10, 100, 1000];
+    const ROW_COUNTS: &'static [i32] = &[0, 1, 10, 100, 1_000, fixtures::FILM_COUNT];
 
-    fn fixture() -> &'static [&'static str];
     fn expected_row(position: i32) -> Self::Row;
     fn decode_sqlx(row: sqlx::postgres::PgRow) -> Result<Self::Row, sqlx::Error>;
     fn decode_postgres(row: tokio_postgres::Row) -> Self::Row;
@@ -54,7 +53,19 @@ pub(super) trait ReadQuery: Sized + 'static {
     #[cfg(feature = "diesel-sync")]
     fn decode_xitca_owned(row: xitca_postgres::row::RowOwned) -> Self::Row;
     #[cfg(feature = "diesel-sync")]
-    fn collect_libpq(result: &crate::libpq::ResultSet) -> Vec<Self::Row>;
+    fn libpq_rows(result: &crate::libpq::ResultSet) -> impl Iterator<Item = Self::Row>;
+    #[cfg(feature = "diesel-async")]
+    fn stream_diesel_async(
+        connection: &mut diesel_async::AsyncPgConnection,
+        parameter: i32,
+        consume: impl FnMut(Self::Row) + Send,
+    ) -> impl Future<Output = ()> + Send;
+    #[cfg(feature = "diesel-sync")]
+    fn stream_diesel(
+        connection: &mut diesel::PgConnection,
+        parameter: i32,
+        consume: impl FnMut(Self::Row),
+    );
     #[cfg(feature = "diesel-async")]
     fn load_diesel_async(
         connection: &mut diesel_async::AsyncPgConnection,
@@ -93,7 +104,7 @@ macro_rules! decode_diesel_row {
 macro_rules! read_query {
     (
         $query:ident, $name:literal, $row:ty,
-        $fixture:path, $expected_row:path,
+        $expected_row:path,
         $before:literal, $after:literal,
         $($column:tt => $sql_type:ident $(<$inner_type:ident>)?),+ $(,)?
     ) => {
@@ -112,10 +123,6 @@ macro_rules! read_query {
             const SQL: &'static str = concat!($before, "$1", $after);
             #[cfg(any(feature = "diesel-async", feature = "diesel-sync"))]
             const SQL_PARTS: (&'static str, &'static str) = ($before, $after);
-
-            fn fixture() -> &'static [&'static str] {
-                $fixture()
-            }
 
             fn expected_row(position: i32) -> Self::Row {
                 $expected_row(position)
@@ -139,13 +146,31 @@ macro_rules! read_query {
             }
 
             #[cfg(feature = "diesel-sync")]
-            fn collect_libpq(result: &crate::libpq::ResultSet) -> Vec<Self::Row> {
+            fn libpq_rows(result: &crate::libpq::ResultSet) -> impl Iterator<Item = Self::Row> {
                 use crate::libpq_queries::DecodeField;
 
                 result
                     .rows::<{ [$($column),+].len() }>()
                     .map(|fields| ($(DecodeField::decode(fields[$column]),)+))
-                    .collect()
+            }
+
+            #[cfg(feature = "diesel-async")]
+            async fn stream_diesel_async(
+                connection: &mut diesel_async::AsyncPgConnection,
+                parameter: i32,
+                mut consume: impl FnMut(Self::Row) + Send,
+            ) {
+                use diesel_async::RunQueryDsl;
+                use futures_util::TryStreamExt;
+
+                let rows = crate::diesel_driver::PreparedQuery::<Self>::new(parameter)
+                    .load_stream(connection)
+                    .await
+                    .unwrap();
+                let mut rows = std::pin::pin!(rows);
+                while let Some(row) = rows.try_next().await.unwrap() {
+                    consume(decode_diesel_row!(row, $($column => $sql_type),+));
+                }
             }
 
             #[cfg(feature = "diesel-async")]
@@ -154,16 +179,32 @@ macro_rules! read_query {
                 parameter: i32,
             ) -> Vec<Self::Row> {
                 use diesel_async::RunQueryDsl;
-                use futures_util::TryStreamExt;
 
                 crate::diesel_driver::PreparedQuery::<Self>::new(parameter)
-                    .load_stream(connection)
+                    .load(connection)
                     .await
                     .unwrap()
-                    .map_ok(|row| decode_diesel_row!(row, $($column => $sql_type),+))
-                    .try_collect()
-                    .await
-                    .unwrap()
+                    .into_iter()
+                    .map(|row| decode_diesel_row!(row, $($column => $sql_type),+))
+                    .collect()
+            }
+
+            #[cfg(feature = "diesel-sync")]
+            fn stream_diesel(
+                connection: &mut diesel::PgConnection,
+                parameter: i32,
+                mut consume: impl FnMut(Self::Row),
+            ) {
+                use diesel::RunQueryDsl;
+                use diesel::pg::PgRowByRowLoadingMode;
+
+                let rows = crate::diesel_driver::PreparedQuery::<Self>::new(parameter)
+                    .load_iter::<_, PgRowByRowLoadingMode>(connection)
+                    .unwrap();
+                for row in rows {
+                    let row = row.unwrap();
+                    consume(decode_diesel_row!(row, $($column => $sql_type),+));
+                }
             }
 
             #[cfg(feature = "diesel-sync")]
@@ -172,14 +213,13 @@ macro_rules! read_query {
                 parameter: i32,
             ) -> Vec<Self::Row> {
                 use diesel::RunQueryDsl;
-                use diesel::connection::DefaultLoadingMode;
 
                 crate::diesel_driver::PreparedQuery::<Self>::new(parameter)
-                    .load_iter::<_, DefaultLoadingMode>(connection)
+                    .load(connection)
                     .unwrap()
-                    .map(|row| row.map(|row| decode_diesel_row!(row, $($column => $sql_type),+)))
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap()
+                    .into_iter()
+                    .map(|row| decode_diesel_row!(row, $($column => $sql_type),+))
+                    .collect()
             }
         }
     };
@@ -187,9 +227,9 @@ macro_rules! read_query {
 
 read_query!(
     RentalHistory, "rental_history", RentalHistoryRow,
-    fixtures::rental_history_fixture, fixtures::rental_history_row,
+    fixtures::rental_history_row,
     "SELECT rental_id, title, return_date
-         FROM pg_temp.bench_pagila_rental_history
+         FROM fast_postgres_bench.rental_history
          ORDER BY rental_id DESC
          LIMIT ",
     "::integer",
@@ -198,19 +238,19 @@ read_query!(
 
 read_query!(
     CatalogNarrow, "catalog_narrow", CatalogNarrowRow,
-    fixtures::catalog_fixture, fixtures::catalog_narrow_row,
+    fixtures::catalog_narrow_row,
     "SELECT film_id, title, release_date, length, latest_open_rental_id, last_update, is_available
-         FROM pg_temp.bench_pagila_catalog WHERE film_id BETWEEN 1 AND ",
+         FROM fast_postgres_bench.catalog WHERE film_id BETWEEN 1 AND ",
     "::integer ORDER BY film_id",
     0 => Int4, 1 => Text, 2 => Date, 3 => Int2, 4 => Nullable<Int8>, 5 => Timestamptz, 6 => Bool,
 );
 
 read_query!(
     CatalogWide, "catalog_wide", CatalogWideRow,
-    fixtures::catalog_fixture, fixtures::catalog_wide_row,
+    fixtures::catalog_wide_row,
     "SELECT film_id, title, description, release_date, latest_open_rental_id, rental_duration,
             rental_rate_cents, length, replacement_cost_cents, rating, last_update, is_available
-         FROM pg_temp.bench_pagila_catalog WHERE film_id BETWEEN 1 AND ",
+         FROM fast_postgres_bench.catalog WHERE film_id BETWEEN 1 AND ",
     "::integer ORDER BY film_id",
     0 => Int4, 1 => Text, 2 => Text, 3 => Date, 4 => Nullable<Int8>, 5 => Int4,
     6 => Int4, 7 => Int2, 8 => Int4, 9 => Text, 10 => Timestamptz, 11 => Bool,
@@ -218,8 +258,8 @@ read_query!(
 
 read_query!(
     WideText, "wide_text", WideTextRow,
-    fixtures::wide_text_fixture, fixtures::wide_text_row,
-    "SELECT description FROM pg_temp.bench_pagila_wide_text WHERE film_id BETWEEN 1 AND ",
+    fixtures::wide_text_row,
+    "SELECT description FROM fast_postgres_bench.wide_text WHERE film_id BETWEEN 1 AND ",
     "::integer ORDER BY film_id",
     0 => Text,
 );

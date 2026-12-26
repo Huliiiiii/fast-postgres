@@ -1,164 +1,178 @@
-use std::env;
-use std::future::Future;
-#[cfg(feature = "diesel-sync")]
-use std::hint::black_box;
 use std::io::{self, Write};
-use std::num::NonZeroUsize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use criterion::Bencher;
-use tokio::runtime::Runtime;
-use tokio::sync::{mpsc, oneshot};
+use tokio::runtime::Builder;
 
-// Queries per connection before latency sampling.
+use crate::database::Database;
+
 pub(super) const WARMUP_QUERIES: usize = 128;
 
-fn sample_count() -> Option<usize> {
-    env::var("FAST_POSTGRES_BENCH_LATENCY_SAMPLES")
-        .ok()
-        .map(|samples| {
-            samples
-                .parse::<NonZeroUsize>()
-                .expect("FAST_POSTGRES_BENCH_LATENCY_SAMPLES must be a positive integer")
-                .get()
-        })
+pub(super) struct ClientCpu {
+    user: Duration,
+    system: Duration,
 }
 
-fn raw_samples() -> bool {
-    env::var_os("FAST_POSTGRES_BENCH_RAW_SAMPLES").is_some()
-}
-
-pub(super) fn check_mode() {
-    if sample_count().is_some() {
-        assert!(
-            env::args_os().any(|arg| arg == "--test"),
-            "latency sampling requires --test; run Criterion without latency sampling"
-        );
-    }
-}
-
-pub(super) struct Samples {
-    name: String,
-    pub(super) count: usize,
-    raw: bool,
-    pub(super) timings: Vec<Duration>,
-}
-
-impl Samples {
-    fn new(workload: &str, client: &str, row_count: i32) -> Option<Self> {
-        let count = sample_count()?;
-        Some(Self {
-            name: format!("{workload}/{client}/{row_count}"),
-            count,
-            raw: raw_samples(),
-            timings: Vec::with_capacity(count),
-        })
-    }
-
-    fn write_samples(&self, timings: &[Duration]) {
-        let mut stdout = io::BufWriter::new(io::stdout().lock());
-        for time in timings {
-            let nanos = time.as_nanos();
-            writeln!(stdout, "query_sample,{},{nanos},0,{nanos}", self.name).unwrap();
+impl ClientCpu {
+    #[cfg(unix)]
+    pub(super) fn now() -> Self {
+        let mut usage = std::mem::MaybeUninit::uninit();
+        // SAFETY: getrusage writes to a valid rusage buffer and initializes it on success.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+            panic!("getrusage failed: {}", io::Error::last_os_error());
         }
-        stdout.flush().unwrap();
-    }
-
-    pub(super) fn finish(self) {
-        // Keep the samples in execution order until after export.
-        if self.raw {
-            self.write_samples(&self.timings);
+        // SAFETY: getrusage succeeded.
+        let usage = unsafe { usage.assume_init() };
+        let duration = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+        Self {
+            user: duration(usage.ru_utime),
+            system: duration(usage.ru_stime),
         }
-        let Self {
-            name, mut timings, ..
-        } = self;
-        let count = timings.len();
-        let mean =
-            timings.iter().map(Duration::as_secs_f64).sum::<f64>() * 1_000_000.0 / count as f64;
-        timings.sort_unstable();
-        let best = timings[0].as_secs_f64() * 1_000_000.0;
-        let p50 = timings[count - count / 2 - 1].as_secs_f64() * 1_000_000.0;
-        let p95 = timings[count - count / 20 - 1].as_secs_f64() * 1_000_000.0;
-        let p99 = timings[count - count / 100 - 1].as_secs_f64() * 1_000_000.0;
-        println!(
-            "{name}: best={best:.3} us mean={mean:.3} us p50={p50:.3} us p95={p95:.3} us p99={p99:.3} us n={count}"
-        );
+    }
+
+    #[cfg(windows)]
+    pub(super) fn now() -> Self {
+        use winapi::shared::minwindef::FILETIME;
+        use winapi::um::processthreadsapi::{GetCurrentProcess, GetProcessTimes};
+
+        let [mut created, mut exited, mut system, mut user] = [FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        }; 4];
+        // SAFETY: The current process handle is valid and each output has its own storage.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut created,
+                &mut exited,
+                &mut system,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            panic!("GetProcessTimes failed: {}", io::Error::last_os_error());
+        }
+        let duration = |t: FILETIME| {
+            let ticks = (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+            Duration::from_nanos(ticks * 100)
+        };
+        Self {
+            user: duration(user),
+            system: duration(system),
+        }
+    }
+
+    pub(super) fn elapsed(self) -> Self {
+        let end = Self::now();
+        Self {
+            user: end.user - self.user,
+            system: end.system - self.system,
+        }
     }
 }
 
-pub(super) type IterationBatch = (u64, oneshot::Sender<Duration>);
-
-pub(super) struct AsyncBatches {
-    pub(super) samples: Option<Samples>,
-    pub(super) iterations: mpsc::UnboundedReceiver<IterationBatch>,
+pub(super) struct Timings {
+    pub(super) latencies: Vec<Duration>,
+    pub(super) client_cpu: ClientCpu,
 }
 
-// Expand the loop at the call site so the compiler can check that the query
-// future is Send even when it borrows the connection.
-macro_rules! record_async_samples {
-    ($batches:expr, $sample:expr) => {
-        if let Some(mut samples) = $batches.samples.take() {
-            for _ in 0..$crate::latency::WARMUP_QUERIES {
-                std::hint::black_box($sample);
+pub(super) enum Action {
+    List,
+    Sample {
+        name: String,
+        count: usize,
+        timings: Option<Timings>,
+    },
+}
+
+impl Action {
+    pub(super) fn write_samples(self) {
+        if let Self::Sample { name, timings, .. } = self {
+            let timings = timings.unwrap_or_else(|| panic!("unknown benchmark case {name}"));
+            let mut stdout = io::BufWriter::new(io::stdout().lock());
+            writeln!(stdout, "{name}").unwrap();
+            writeln!(stdout, "{}", timings.client_cpu.user.as_nanos()).unwrap();
+            writeln!(stdout, "{}", timings.client_cpu.system.as_nanos()).unwrap();
+            for time in timings.latencies {
+                writeln!(stdout, "{}", time.as_nanos()).unwrap();
             }
-            for _ in 0..samples.count {
-                samples.timings.push($sample);
-            }
-            samples.finish();
-            return;
+            stdout.flush().unwrap();
         }
-    };
+    }
 }
-pub(super) use record_async_samples;
 
-pub(super) fn benchmark_async<F>(
-    bencher: &mut Bencher<'_>,
-    runtime: &Runtime,
-    workload: &str,
-    client: &str,
-    row_count: i32,
-    measure: impl FnOnce(AsyncBatches) -> F,
-) where
-    F: Future<Output = ()> + Send + 'static,
-{
-    let samples = Samples::new(workload, client, row_count);
-    let record_latency = samples.is_some();
-    let (requests, iterations) = mpsc::unbounded_channel();
-    let task = runtime.spawn(measure(AsyncBatches {
-        samples,
-        iterations,
-    }));
-    if record_latency {
-        runtime.block_on(task).unwrap();
-        bencher.iter_custom(|_| Duration::ZERO);
-    } else {
-        bencher.iter_custom(|count| {
-            let (result, elapsed) = oneshot::channel();
-            requests.send((count, result)).unwrap();
-            elapsed.blocking_recv().unwrap()
+pub(super) struct Workload<'a> {
+    pub(super) name: &'static str,
+    pub(super) rows: &'static [i32],
+    pub(super) action: &'a mut Action,
+}
+
+impl Workload<'_> {
+    pub(super) fn async_case<F>(
+        &mut self,
+        database: &Database,
+        driver: &str,
+        run: impl FnOnce(Database, i32, usize) -> F,
+    ) where
+        F: Future<Output = Timings> + Send + 'static,
+    {
+        self.case(driver, |row_count, count| {
+            let runtime = Builder::new_multi_thread()
+                .worker_threads(8)
+                .enable_all()
+                .build()
+                .unwrap();
+            let task = runtime.spawn(run(database.clone(), row_count, count));
+            runtime.block_on(task).unwrap()
         });
-        drop(requests);
-        runtime.block_on(task).unwrap();
+    }
+
+    pub(super) fn case(&mut self, driver: &str, run: impl FnOnce(i32, usize) -> Timings) {
+        for &rows in self.rows {
+            let case = format!("{}/{driver}/{rows}", self.name);
+            match self.action {
+                Action::List => println!("{case}"),
+                Action::Sample {
+                    name,
+                    count,
+                    timings,
+                } => {
+                    if *name == case {
+                        assert!(timings.is_none(), "duplicate benchmark case {case}");
+                        *timings = Some(run(rows, *count));
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 
-#[cfg(feature = "diesel-sync")]
-pub(super) fn run_sync(
-    workload: &str,
-    client: &str,
-    row_count: i32,
-    mut sample: impl FnMut() -> Duration,
-) -> bool {
-    let Some(mut samples) = Samples::new(workload, client, row_count) else {
-        return false;
-    };
-
-    for _ in 0..WARMUP_QUERIES {
-        black_box(sample());
-    }
-    for _ in 0..samples.count {
-        samples.timings.push(sample());
-    }
-    samples.finish();
-    true
+pub(super) fn elapsed_after_query<T>(start: Instant, result: T) -> Duration {
+    let rows = std::hint::black_box(result);
+    let elapsed = start.elapsed();
+    drop(rows);
+    elapsed
 }
+
+// Expand the same loop for blocking queries and futures borrowing a connection.
+macro_rules! measure_queries {
+    ($count:expr, $query:expr) => {{
+        use $crate::latency::{Timings, WARMUP_QUERIES, elapsed_after_query};
+        let mut latencies = Vec::with_capacity($count);
+        for _ in 0..WARMUP_QUERIES {
+            std::hint::black_box($query);
+        }
+
+        let cpu_start = $crate::latency::ClientCpu::now();
+        for _ in 0..$count {
+            let start = std::time::Instant::now();
+            let elapsed = elapsed_after_query(start, $query);
+            latencies.push(elapsed);
+        }
+        Timings {
+            latencies,
+            client_cpu: cpu_start.elapsed(),
+        }
+    }};
+}
+pub(super) use measure_queries;

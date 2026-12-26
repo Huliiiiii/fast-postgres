@@ -152,6 +152,45 @@ impl Connection {
         result.expect_status(PGRES_COMMAND_OK)
     }
 
+    pub(super) fn stream_prepared<const N: usize>(
+        &mut self,
+        name: &CStr,
+        parameters: [&[u8]; N],
+        mut consume: impl FnMut(&ResultSet),
+    ) -> BenchResult<()> {
+        let parameters = BinaryParameters::new(&parameters);
+        // Libpq copies the statement name and binary parameters before returning.
+        let sent = unsafe {
+            pq::PQsendQueryPrepared(
+                self.raw(),
+                name.as_ptr(),
+                N as c_int,
+                parameters.values.as_ptr(),
+                parameters.lengths.as_ptr(),
+                parameters.formats.as_ptr(),
+                BINARY_FORMAT,
+            )
+        };
+        // Single-row mode must be enabled before reading the first result.
+        if sent == 0 || unsafe { pq::PQsetSingleRowMode(self.raw()) } == 0 {
+            return Err(self.error().into());
+        }
+
+        loop {
+            // PQgetResult transfers ownership of each non-NULL result.
+            let result = unsafe { ResultSet::from_raw(pq::PQgetResult(self.raw())) }
+                .ok_or_else(|| self.error())?;
+            if result.status() == ExecStatusType::PGRES_SINGLE_TUPLE {
+                consume(&result);
+                continue;
+            }
+            result.expect_status(ExecStatusType::PGRES_TUPLES_OK)?;
+            // Drain the terminating NULL before reusing this connection.
+            assert!(unsafe { ResultSet::from_raw(pq::PQgetResult(self.raw())) }.is_none());
+            return Ok(());
+        }
+    }
+
     pub(super) fn exec_prepared<const N: usize>(
         &mut self,
         name: &CStr,

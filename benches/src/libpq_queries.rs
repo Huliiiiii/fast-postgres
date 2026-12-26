@@ -1,16 +1,15 @@
 use std::str;
 
-use criterion::BenchmarkGroup;
-use criterion::measurement::WallTime;
 use pq_sys::ExecStatusType::{PGRES_COMMAND_OK, PGRES_TUPLES_OK};
 use tokio_postgres::types::{FromSql, Type};
 
+use crate::latency::Workload;
 use crate::libpq::{Connection, DRIVER};
 use crate::reads::ReadQuery;
-use crate::synchronous::measure_rows;
-use crate::{CHECK_TRANSPORT, Database, assert_transport, benchmark_client};
+use crate::synchronous::{measure_collect_all, measure_stream};
+use crate::{CHECK_TRANSPORT, Database, FORCE_GENERIC_PLAN, assert_transport};
 
-pub(super) fn connect(database: &Database, fixture: &[&str]) -> Connection {
+pub(super) fn connect(database: &Database) -> Connection {
     let mut connection = Connection::connect(database).unwrap();
     let result = connection.exec(CHECK_TRANSPORT, PGRES_TUPLES_OK).unwrap();
     let mut rows = result.rows::<1>();
@@ -22,9 +21,9 @@ pub(super) fn connect(database: &Database, fixture: &[&str]) -> Connection {
     assert!(rows.next().is_none());
     assert_transport(database, DRIVER, unix_socket);
 
-    for sql in fixture {
-        connection.exec(sql, PGRES_COMMAND_OK).unwrap();
-    }
+    connection
+        .exec(FORCE_GENERIC_PLAN, PGRES_COMMAND_OK)
+        .unwrap();
     connection
 }
 
@@ -93,22 +92,34 @@ decode_binary_fields! {
     jiff::Timestamp => TIMESTAMPTZ,
 }
 
-pub(super) fn benchmark<Q: ReadQuery>(
-    group: &mut BenchmarkGroup<'_, WallTime>,
-    database: &Database,
-) {
-    benchmark_client(group, DRIVER, Q::ROW_COUNTS, |bencher, row_count| {
-        let mut connection = connect(database, Q::fixture());
-        let statement = c"bench_query";
+pub(super) fn benchmark<Q: ReadQuery>(workload: &mut Workload<'_>, database: &Database) {
+    let statement = c"bench_query";
+    let prepare = || {
+        let mut connection = connect(database);
         connection
             .prepare(statement, Q::SQL, &[Type::INT4.oid()])
             .unwrap();
-
-        measure_rows::<Q>(bencher, DRIVER, row_count, |parameter| {
+        connection
+    };
+    workload.case("stream/libpq", |row_count, count| {
+        let mut connection = prepare();
+        measure_stream!(Q, count, row_count, |parameter, consume| {
+            connection
+                .stream_prepared(statement, [&parameter.to_be_bytes()], |result| {
+                    for row in Q::libpq_rows(result) {
+                        consume(row);
+                    }
+                })
+                .unwrap();
+        })
+    });
+    workload.case("collect/libpq", |row_count, count| {
+        let mut connection = prepare();
+        measure_collect_all::<Q>(count, row_count, |parameter| {
             let result = connection
                 .exec_prepared(statement, [&parameter.to_be_bytes()], PGRES_TUPLES_OK)
                 .unwrap();
-            Q::collect_libpq(&result)
-        });
+            Q::libpq_rows(&result).collect()
+        })
     });
 }

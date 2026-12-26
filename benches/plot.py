@@ -3,15 +3,14 @@
 # dependencies = ["matplotlib==3.11.2", "numpy==2.5.5"]
 # ///
 
-"""Plot empirical cumulative latency distributions and refresh their Markdown tables."""
+"""Plot query latency and client CPU time and refresh their Markdown tables."""
 
 import argparse
 import csv
 import json
 import re
-from collections import defaultdict
-from itertools import chain
-from math import ceil, log
+from dataclasses import dataclass
+from math import ceil
 from pathlib import Path
 from statistics import mean, median
 
@@ -20,15 +19,21 @@ import numpy as np
 
 matplotlib.use("Agg")
 from matplotlib import pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
-RESULTS = Path(__file__).resolve().parent / "results"
-README = RESULTS.parent / "README.md"
-RUNTIME_DRIVERS = {
-    "tokio": ("fast-postgres", "zero-postgres", "xitca-postgres", "tokio-postgres", "diesel-async", "sqlx"),
-    "sync": ("fast-postgres-blocking", "zero-postgres-sync", "xitca-postgres-sync", "postgres", "diesel", "libpq"),
+BENCHES = Path(__file__).resolve().parent
+RESULTS = BENCHES / "results"
+PLOTS = BENCHES / "plots"
+REPORTS = {
+    ("queries", "tcp"): BENCHES / "README.md",
+    ("queries", "unix"): BENCHES / "unix-socket.md",
+    ("sync", "tcp"): BENCHES / "sync.md",
+    ("sync", "unix"): BENCHES / "sync.md",
 }
-RUNTIME_LABELS = {"tokio": "Tokio", "sync": "Sync"}
+RUNTIME_LABELS = {"queries": "Tokio", "sync": "Sync"}
+MODE_LABELS = {"stream": "Stream", "collect": "Collect"}
 DRIVER_LABELS = {
     "fast-postgres": "fast-postgres",
     "zero-postgres": "zero-postgres",
@@ -58,14 +63,12 @@ DRIVER_COLORS = {
     "libpq": "#826400",
 }
 TRANSPORT_NAMES = {"tcp": "TCP", "unix": "Unix socket"}
-RETIRED_DRIVERS = {"smol-local", "smol-config-connect", "sqlx-smol"}
-FIGURE_LINK = r"^!\[[^\n]*\]\((?P<chart>[^\n()]+\.png)\)"
+FIGURE_LINK = r"^!\[(?P<alt>[^\n]*)\]\((?P<chart>[^\n()]+\.png)\)"
 MIN_ROUNDS = 6
 
 
-def readme_cases(readme):
+def readme_titles(readme):
     titles = {}
-    cases = set()
     headings_and_figures = rf"^### (?P<title>.+)$|{FIGURE_LINK}"
     for match in re.finditer(headings_and_figures, readme, re.MULTILINE):
         if match["title"]:
@@ -75,20 +78,21 @@ def readme_cases(readme):
         chart = Path(match["chart"])
         if chart.parent != Path("plots"):
             continue
-        workload, count, _ = chart.stem.rsplit("-", 2)
+        workload, _, _ = chart.stem.rsplit("-", 2)
         workload = workload.replace("-", "_")
-        cases.add(f"{workload}/{count}")
+        for mode in MODE_LABELS:
+            workload = workload.removesuffix(f"_{mode}")
         if titles.setdefault(workload, title) != title:
             raise ValueError(f"{workload} charts appear under different README workload headings")
-    return titles, cases
+    return titles
 
 
 def case_title(case, titles):
-    workload, count = case.split("/", 1)
-    name = titles[workload]
+    workload, mode, count = case.split("/")
+    name = titles[workload.removeprefix("sync_")]
     rows = int(count)
     unit = "row" if rows == 1 else "rows"
-    return f"{name} · {rows:,} {unit}"
+    return f"{name} · {rows:,} {unit} · {MODE_LABELS[mode]}"
 
 
 def figure_filename(case, transport):
@@ -100,49 +104,21 @@ def percentile(ordered, p):
     return ordered[ceil(p * len(ordered)) - 1]
 
 
-def runtime_groups(drivers):
-    unknown = set(drivers).difference(*RUNTIME_DRIVERS.values())
-    if unknown:
-        raise ValueError(f"no runtime group for {', '.join(sorted(unknown))}")
-    for runtime, order in RUNTIME_DRIVERS.items():
-        group = {driver: drivers[driver] for driver in order if driver in drivers}
-        if group:
-            yield runtime, group
-
-
 def draw_ecdf(panel, driver, samples, left, right, color):
-    visible_count = np.searchsorted(samples, right, side="right")
-    visible = samples[:visible_count]
-    times, counts = np.unique(visible, return_counts=True)
-    cumulative = counts.cumsum()
+    # Requests below the visible range still count towards the cumulative percentage.
+    start, end = np.searchsorted(samples, [left, right], side="right")
+    times, counts = np.unique(samples[start:end], return_counts=True)
+    cumulative = start + counts.cumsum()
 
     # Keep genuine steps and bound the approximation to less than 1/512 of the y-axis.
     levels = np.linspace(0, len(samples), 513)
-    indices = np.searchsorted(cumulative, levels[levels <= visible_count])
+    indices = np.searchsorted(cumulative, levels[(levels > start) & (levels <= end)])
     indices = np.unique(np.append(indices, len(times) - 1))
     x = np.concatenate(([left], times[indices], [right]))
-    y = np.concatenate(([0], cumulative[indices], [visible_count])) * (100 / len(samples))
+    y = np.concatenate(([start], cumulative[indices], [end])) * (100 / len(samples))
     linewidth, linestyle = (0.5, "--") if driver == "libpq" else (0.55, "-")
-    panel.step(x / 1000, y, where="post", label=DRIVER_LABELS[driver], color=color, linewidth=linewidth,
+    panel.step(x / 1000, y, where="post", color=color, linewidth=linewidth,
                linestyle=linestyle, gid=f"ecdf-{driver}")
-
-
-def filter_outliers(rounds):
-    if len(rounds) < MIN_ROUNDS or any(not values or min(values) <= 0 for values in rounds.values()):
-        return rounds
-
-    log_maxima = {number: log(max(values)) for number, values in rounds.items()}
-    center = median(log_maxima.values())
-    mad = median(abs(value - center) for value in log_maxima.values())
-    if mad == 0:
-        return rounds
-
-    cutoff = center + 3.5 * mad / 0.67448975
-    filtered = rounds.copy()
-    for number, values in rounds.items():
-        if log_maxima[number] > cutoff:
-            filtered[number] = [value for value in values if log(value) <= cutoff]
-    return filtered
 
 
 def has_tenfold_span(distributions):
@@ -151,56 +127,110 @@ def has_tenfold_span(distributions):
     return lower > 0 and upper >= 10 * lower
 
 
+@dataclass
+class Round:
+    latencies: list[int]
+    client_user_cpu_ns: int
+    client_system_cpu_ns: int
+
+
+@dataclass
+class CpuPerQuery:
+    user_ns: float
+    system_ns: float
+
+    @property
+    def total_ns(self):
+        return self.user_ns + self.system_ns
+
+
 def uses_log_scale(driver_rounds, distributions):
     if any(samples[0] <= 0 for samples in distributions.values()):
         return False
     if not has_tenfold_span(distributions.values()):
         return False
 
-    matched = set.intersection(*(
-        {number for number, samples in rounds.items() if samples}
-        for rounds in driver_rounds.values()
-    ))
-    if len(matched) < MIN_ROUNDS:
+    numbers = next(iter(driver_rounds.values())).keys()
+    if len(numbers) < MIN_ROUNDS:
         return False
 
     wide = sum(
-        has_tenfold_span([sorted(rounds[number]) for rounds in driver_rounds.values()])
-        for number in matched
+        has_tenfold_span([sorted(rounds[number].latencies) for rounds in driver_rounds.values()])
+        for number in numbers
     )
-    return wide * 2 > len(matched)
+    return wide * 2 > len(numbers)
 
 
-def plot_case(case, transport, title, driver_rounds, p50s, output):
-    distributions = {
-        driver: np.sort(np.concatenate(list(rounds.values()))) for driver, rounds in driver_rounds.items()
-    }
-    lower = min(samples[0] for samples in distributions.values())
-    upper = max(percentile(samples, 0.95) for samples in distributions.values())
-    right = max(upper, 1)
-    log_scale = uses_log_scale(driver_rounds, distributions)
-    if log_scale:
+class Plot:
+    def __init__(self, title, driver_rounds):
+        self.title = title
+        self.distributions = {}
+        self.percentiles = {}
+        self.cpu_per_query = {}
+        for driver, rounds in driver_rounds.items():
+            samples = sorted(value for r in rounds.values() for value in r.latencies)
+            self.distributions[driver] = samples
+            self.percentiles[driver] = median(samples), percentile(samples, 0.95)
+            cpu = CpuPerQuery(
+                sum(r.client_user_cpu_ns for r in rounds.values()) / len(samples),
+                sum(r.client_system_cpu_ns for r in rounds.values()) / len(samples),
+            )
+            if cpu.total_ns == 0:
+                raise ValueError(f"{title}: client CPU time below clock resolution, increase --samples")
+            self.cpu_per_query[driver] = cpu
+        self.log_scale = uses_log_scale(driver_rounds, self.distributions)
+
+
+def draw_cpu(panel, cpu_per_query):
+    drivers = sorted(cpu_per_query, key=lambda driver: cpu_per_query[driver].total_ns)
+    panel.set_xlim(0, cpu_per_query[drivers[-1]].total_ns)
+    panel.set_ylim(len(drivers), -0.65)
+    panel.set_xticks([])
+    panel.set_yticks([])
+    panel.spines[:].set_visible(False)
+    panel.set_xlabel("Client CPU time per query (µs)", fontsize=10)
+    system_fill = {"alpha": 0.22, "linewidth": 0}
+    system_line = {"linestyle": (0, (2, 1.5)), "linewidth": 1.8}
+    gray = "#4c5a6d"
+    system_key = (Patch(facecolor=gray, **system_fill), Line2D([], [], color=gray, **system_line))
+    panel.legend([Patch(facecolor=gray), system_key], ["User", "System"],
+                 loc="upper center", ncols=2, frameon=False, fontsize=9, borderaxespad=0)
+
+    for i, driver in enumerate(drivers):
+        cpu = cpu_per_query[driver]
+        color = DRIVER_COLORS[driver]
+        y = i + 0.68
+        panel.barh(y, cpu.user_ns, height=0.24, facecolor=color)
+        panel.barh(y, cpu.system_ns, left=cpu.user_ns, height=0.24, facecolor=color, **system_fill)
+        panel.plot([cpu.user_ns, cpu.total_ns], [y, y], color=color, **system_line)
+        panel.text(0, i + 0.45, DRIVER_LABELS[driver], fontsize=9)
+        panel.text(1, i + 0.45, f"{cpu.total_ns / 1000:,.2f}", fontsize=9, ha="right",
+                   transform=panel.get_yaxis_transform())
+
+
+def plot_case(plot, path):
+    distributions = plot.distributions
+    upper = max(p95 for _, p95 in plot.percentiles.values())
+    if plot.log_scale:
+        lower = min(samples[0] for samples in distributions.values())
+        right = upper
         left = lower * (lower / right) ** 0.04
     else:
-        margin = max((upper - lower) * 0.04, 10)
+        lower = min(percentile(samples, 0.01) for samples in distributions.values())
+        margin = max((upper - lower) * 0.05, 10)
         left = max(0, lower - margin)
-        center = median(p50s[driver] for driver in distributions)
-        min_span = 0.5 * center
-        if right - left < min_span:
-            half_span = max(min_span / 2, center - left, right - center)
-            left = max(0, center - half_span)
-            right = center + half_span
+        right = upper + margin
 
-    figure, panel = plt.subplots(
-        figsize=(9.6, 3.6), layout="constrained",
+    figure, (panel, cpu) = plt.subplots(
+        1, 2, figsize=(9.6, 3.6), width_ratios=(2, 1), layout="constrained", gridspec_kw={"wspace": 0.08},
     )
-    figure.suptitle(title, x=0.02, ha="left", fontsize=14, fontweight="bold")
-    if log_scale:
+    figure.suptitle(plot.title, x=0.02, ha="left", fontsize=14, fontweight="bold")
+    if plot.log_scale:
         panel.set_xscale("log")
         panel.xaxis.set_major_locator(LogLocator(subs=(1, 2, 5)))
         panel.xaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g}"))
         panel.xaxis.set_minor_formatter(NullFormatter())
-    panel.set_xlabel("Latency (µs, log)" if log_scale else "Latency (µs)", fontsize=10)
+    panel.set_xlabel("Latency (µs, log)" if plot.log_scale else "Latency (µs)", fontsize=10)
     panel.set_ylabel("Timed requests completed", fontsize=10)
     panel.set_facecolor("#f1f4f8")
     panel.set_axisbelow(True)
@@ -213,144 +243,128 @@ def plot_case(case, transport, title, driver_rounds, p50s, output):
     panel.axhline(50, color="#697386", linestyle="--", linewidth=0.5)
 
     for driver, samples in distributions.items():
-        color = DRIVER_COLORS.get(driver, "#475569")
+        color = DRIVER_COLORS[driver]
         draw_ecdf(panel, driver, samples, left, right, color)
-        panel.plot(p50s[driver] / 1000, 50, marker="o", markersize=4, color=color, markeredgecolor="white",
+        panel.plot(plot.percentiles[driver][0] / 1000, 50, marker="o", markersize=4, color=color, markeredgecolor="white",
                    zorder=3)
 
-    figure.legend(loc="outside lower center", ncols=3, frameon=False, fontsize=9)
-    filename = figure_filename(case, transport)
-    figure.savefig(output / filename, dpi=150, metadata={
-        "Description": "Each step shows the share of retained requests at or below its latency. "
-        "Dots mark median latency. Each percentage includes requests beyond the right edge.",
+    draw_cpu(cpu, plot.cpu_per_query)
+    figure.align_xlabels()
+    figure.savefig(path, dpi=150, metadata={
+        "Description": "Each step shows the share of timed requests at or below its latency. "
+        "Dots mark median latency. Percentages include requests outside the visible range. "
+        "Bars show mean client CPU time per query. Solid segments show user time and dashed lines show system time.",
     })
     plt.close(figure)
 
 
-def read_samples(paths, selected):
-    cases = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
-    round_sources = {}
-    for index, path in enumerate(paths):
-        with path.open(newline="") as source:
-            for row in csv.DictReader(source):
-                case, transport, driver = row["case"], row["transport"], row["driver"]
-                if not selected(case, transport, driver):
-                    continue
-                number = int(row["round"])
-                first = round_sources.setdefault((case, transport, driver, number), index)
-                if first != index:
-                    raise ValueError(
-                        f"duplicate samples for {case} over {transport}, {driver} round {number} "
-                        f"in {paths[first]} and {path}"
-                    )
-                cases[case, transport][driver][number].append(int(row["elapsed_ns"]))
-    return cases
+def read_run(path):
+    metadata = json.loads(path.with_name("metadata.json").read_text())
+    args = metadata["arguments"]
+    suite, transport = args["suite"], args["transport"]
+
+    # xtask records the registered cases before applying case and driver filters.
+    defaults = metadata.get("default_cases")
+    if not defaults:
+        raise ValueError("missing case list, rerun `cargo x bench` to generate it")
+    rounds = range(1, args["rounds"] + 1)
+    if not rounds or args["samples"] < 1:
+        raise ValueError("expected a nonempty benchmark run")
+    cases = {}
+    for case, drivers in defaults.items():
+        if not drivers or not set(drivers) <= DRIVER_LABELS.keys():
+            raise ValueError(f"missing drivers or unknown plot labels for {case}")
+        cases[case] = {driver: {} for driver in DRIVER_LABELS if driver in drivers}
+
+    def default_records(records):
+        for record in records:
+            if record["case"] not in cases:
+                continue
+            if record["transport"] != transport:
+                raise ValueError(f"expected {transport} samples and round summaries")
+            key = record["case"], record["driver"], int(record["round"])
+            yield key, record
+
+    pending = {
+        (case, driver, number): []
+        for case, drivers in cases.items() for driver in drivers for number in rounds
+    }
+    with path.open(newline="") as source:
+        for key, row in default_records(csv.DictReader(source)):
+            pending[key].append(int(row["elapsed_ns"]))
+
+    with path.with_name("rounds.jsonl").open() as source:
+        for key, record in default_records(map(json.loads, source)):
+            case, driver, number = key
+            samples = pending.pop(key)
+            if not (len(samples) == args["samples"] == record["samples"]) or mean(samples) != record["mean_ns"]:
+                raise ValueError(f"missing or inconsistent samples for {case}, {driver}, round {number}")
+            user = record.get("client_user_cpu_ns")
+            system = record.get("client_system_cpu_ns")
+            total = record.get("client_cpu_ns")
+            if any(type(t) is not int or t < 0 for t in (user, system, total)) or user + system != total:
+                raise ValueError(f"missing or inconsistent CPU times for {case}, {driver}, round {number}. "
+                                 "Rerun the benchmark to collect user and system CPU times")
+            cases[case][driver][number] = Round(samples, user, system)
+    if pending:
+        case, driver, number = min(pending)
+        raise ValueError(f"missing round for {case}, {driver}, round {number}")
+    return suite, transport, cases
 
 
-def read_rounds(paths, selected):
-    cases = defaultdict(lambda: defaultdict(dict))
-    for path in paths:
-        with path.open() as source:
-            for line in source:
-                record = json.loads(line)
-                case, transport, driver = record["case"], record["transport"], record["driver"]
-                if not selected(case, transport, driver):
-                    continue
-                rounds = cases[case, transport][driver]
-                number = record["round"]
-                if number in rounds:
-                    raise ValueError(f"duplicate benchmark round in {path}: {record}")
-                rounds[number] = record
-    return cases
+def results_table(plot):
+    headers = ["Driver", "P50 (µs)", "P95 (µs)", "CPU (µs/query)", "User (µs/query)", "System (µs/query)"]
+    metrics = {driver: (*values, plot.cpu_per_query[driver].total_ns) for driver, values in plot.percentiles.items()}
+    fastest = tuple(map(min, zip(*metrics.values(), strict=True)))
 
-
-def latency_table(drivers, p50s, samples):
-    percentiles = {}
-    for driver in drivers:
-        ordered = sorted(chain.from_iterable(samples[driver].values()))
-        percentiles[driver] = (p50s[driver], percentile(ordered, .95))
-    fastest = tuple(map(min, zip(*percentiles.values(), strict=True)))
-
-    headers = ["Driver", "P50 (µs)", "P95 (µs)"]
-
-    driver_order = sorted(
-        drivers,
-        key=lambda driver: (driver not in {"fast-postgres", "fast-postgres-blocking"}, percentiles[driver]),
-    )
     rows = []
-    for driver in driver_order:
+    for driver in sorted(metrics, key=lambda driver: metrics[driver][0]):
         row = [DRIVER_LABELS[driver]]
-        for value, baseline in zip(percentiles[driver], fastest, strict=True):
+        for value, baseline in zip(metrics[driver], fastest, strict=True):
             cell = f"{value / 1000:,.2f} ({value / baseline:.1%})"
             row.append(f"**{cell}**" if value == baseline else cell)
+        cpu = plot.cpu_per_query[driver]
+        row.extend([f"{cpu.user_ns / 1000:,.2f}", f"{cpu.system_ns / 1000:,.2f}"])
         rows.append(row)
 
     widths = [max(map(len, column)) for column in zip(headers, *rows, strict=True)]
-    separator = ["-" * widths[0], *("-" * (width - 1) + ":" for width in widths[1:])]
+    separator = ["-" * widths[0]]
+    separator.extend("-" * (width - 1) + ":" for width in widths[1:])
     return "".join(
         "| " + " | ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)) + " |\n"
         for row in (headers, separator, *rows)
     )
 
 
-def validate_rounds(samples, latency):
-    if samples.keys() != latency.keys():
-        raise ValueError("CSV samples and latency rounds must cover the same cases and transports")
-
-    for key, drivers in samples.items():
-        case, transport = key
-        times = latency[key]
-        if drivers.keys() != times.keys():
-            raise ValueError(f"{case} over {transport}: samples and rounds must cover the same drivers")
-        for driver, rounds in drivers.items():
-            if rounds.keys() != times[driver].keys() or any(
-                len(values) != times[driver][number]["samples"] or mean(values) != times[driver][number]["mean_ns"]
-                for number, values in rounds.items()
-            ):
-                raise ValueError(f"{case} over {transport}: {driver} CSV samples do not match latency rounds")
-
-
-def readme_tables(latency, p50s, samples):
-    tables = {}
-    for (case, transport), drivers in latency.items():
-        for _, group in runtime_groups(drivers):
-            filename = figure_filename(case, transport)
-            tables[filename] = latency_table(group, p50s[case, transport], samples[case, transport])
-    return tables
-
-
-def refresh_readme(path, output, tables):
-    output_path = output.resolve()
+def refresh_readme(path, tables):
+    pending = set(tables)
 
     def replace_table(match):
-        chart = (path.parent / match["chart"]).resolve()
-        if chart.parent != output_path or chart.name not in tables:
+        chart = Path(match["chart"])
+        if chart.parent != Path("plots") or chart.name not in tables:
             return match[0]
-        return match["image"] + tables.pop(chart.name)
+        if chart.name not in pending:
+            raise ValueError(f"duplicate table in {path} for {chart}")
+        pending.remove(chart.name)
+        return match["image"] + tables[chart.name]
 
-    return re.sub(
+    document = re.sub(
         rf"(?P<image>{FIGURE_LINK}\n\n)(?:\|[^\n]*\|\n)+",
         replace_table, path.read_text(), flags=re.MULTILINE,
     )
+    if pending:
+        raise ValueError(f"no table in {path} for charts {', '.join(sorted(pending))}")
+    return document
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("samples", nargs="*", type=Path, help="samples.csv files (default: the latest run)")
-    parser.add_argument("--output", type=Path, help="directory for PNG plots (required with explicit CSV files)")
     parser.add_argument(
-        "--readme", action="append", type=Path, default=[],
-        help="refresh tables below figures in this Markdown document (repeat for multiple documents)",
+        "samples", nargs="*", type=Path, help="samples.csv files from complete runs (default: the latest run)",
     )
-    parser.add_argument("--case", action="append", default=[], help="regex matched against workload/row-count")
-    parser.add_argument("--transport", choices=TRANSPORT_NAMES, help="select a transport")
-    parser.add_argument("--runtime", choices=RUNTIME_DRIVERS, help="select a runtime")
     args = parser.parse_args()
 
-    if args.samples:
-        if args.output is None:
-            parser.error("--output is required when specifying CSV files")
-    else:
+    if not args.samples:
         latest = RESULTS / "latest"
         try:
             run_name = latest.read_text(encoding="utf-8").strip()
@@ -368,64 +382,36 @@ def main():
         if not samples.is_file():
             parser.error(f"latest benchmark result has no samples.csv at {samples}")
         args.samples = [samples]
-        args.output = args.output or run / "plots"
 
-    try:
-        patterns = [re.compile(pattern) for pattern in args.case]
-    except re.error as error:
-        parser.error(f"invalid --case regex: {error}")
+    titles = readme_titles(REPORTS["queries", "tcp"].read_text())
+    runs = set()
+    plots = {}
+    reports = {}
+    for path in args.samples:
+        try:
+            suite, transport, cases = read_run(path)
+            report = REPORTS[suite, transport]
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            parser.error(f"{path}: expected a complete benchmark run ({error})")
+        if (suite, transport) in runs:
+            parser.error(f"provide only one {suite} run over {transport}")
+        runs.add((suite, transport))
 
-    titles, published_cases = readme_cases(README.read_text())
+        tables = reports.setdefault(report, {})
+        for case, drivers in cases.items():
+            title = f"{case_title(case, titles)} · {RUNTIME_LABELS[suite]} · {TRANSPORT_NAMES[transport]}"
+            filename = figure_filename(case, transport)
+            plot = Plot(title, drivers)
+            plots[filename] = plot
+            tables[filename] = results_table(plot)
 
-    def selected(case, transport, driver):
-        return (
-            case.split("/", 1)[0] in titles
-            and (not args.readme or case in published_cases)
-            and driver not in RETIRED_DRIVERS
-            and (not args.transport or transport == args.transport)
-            and (not args.runtime or driver in RUNTIME_DRIVERS[args.runtime])
-            and (not patterns or any(pattern.fullmatch(case) for pattern in patterns))
-        )
-
-    cases = read_samples(args.samples, selected)
-    if not cases:
-        if patterns or args.transport or args.runtime:
-            parser.error("no latency samples match the requested case, transport, and runtime filters")
-        parser.error("the CSV files contain no latency samples for supported benchmark cases")
-
-    if args.readme:
-        latency = read_rounds((path.with_name("rounds.jsonl") for path in args.samples), selected)
-        validate_rounds(cases, latency)
-
-    p50s = {}
-    for (case, transport), drivers in sorted(cases.items()):
-        medians = p50s[case, transport] = {}
-        for driver, rounds in sorted(drivers.items()):
-            filtered = filter_outliers(rounds)
-            total = sum(map(len, rounds.values()))
-            excluded = total - sum(map(len, filtered.values()))
-            if excluded:
-                print(f"{case} over {transport}, {driver}: excluded {excluded} of {total} latency samples")
-            drivers[driver] = filtered
-            medians[driver] = median(chain.from_iterable(filtered.values()))
-
-    if args.readme:
-        tables = readme_tables(latency, p50s, cases)
-        updated = {path: refresh_readme(path, args.output, tables) for path in dict.fromkeys(args.readme)}
-        if tables:
-            documents = ", ".join(map(str, updated))
-            raise ValueError(f"no table in {documents} for charts {', '.join(sorted(tables))}")
-
-    args.output.mkdir(parents=True, exist_ok=True)
+    updated = {path: refresh_readme(path, tables) for path, tables in reports.items()}
+    PLOTS.mkdir(exist_ok=True)
     with matplotlib.rc_context({"path.simplify": False}):
-        for (case, transport), drivers in cases.items():
-            for runtime, rounds in runtime_groups(drivers):
-                transport_name = TRANSPORT_NAMES.get(transport, transport)
-                title = f"{case_title(case, titles)} · {RUNTIME_LABELS[runtime]} · {transport_name}"
-                plot_case(case, transport, title, rounds, p50s[case, transport], args.output)
-    if args.readme:
-        for path, document in updated.items():
-            path.write_text(document)
+        for filename, plot in plots.items():
+            plot_case(plot, PLOTS / filename)
+    for path, document in updated.items():
+        path.write_text(document)
 
 
 if __name__ == "__main__":
