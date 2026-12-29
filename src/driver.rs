@@ -22,7 +22,7 @@ pub(crate) use self::blocking::{BlockingDriver, retry_interrupted};
 use self::session::{Session, SessionStep, WriteAction};
 
 /// Maximum number of row events queued per query.
-pub(crate) const RESULT_QUEUE_CAPACITY: usize = 2;
+pub(crate) const RESULT_QUEUE_CAPACITY: usize = 16;
 /// Maximum number of requests in one connection's input queue.
 const MAX_QUEUED: usize = 32;
 /// Chunk size for blocking reads and receive buffer growth.
