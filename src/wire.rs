@@ -831,7 +831,7 @@ fn write_parse_message(
     let count = u16::try_from(param_types.len())
         .expect("parameter tuples should contain at most 21 parameters");
     check_parse_length(name.len(), sql.len(), count)?;
-    frontend::parse(name, sql, param_types, buffer).map_err(|_| SubmitError::InvalidSql)
+    frontend::parse(name, sql, param_types, buffer).map_err(|_| SubmitError::SqlContainsNul)
 }
 
 /// Whether to send a `Describe` message for the portal before `Execute`.

@@ -116,7 +116,7 @@ pub enum SubmitError {
     #[error("prepared statement belongs to another lease")]
     StatementOutsideLease,
     #[error("SQL contains a NUL byte")]
-    InvalidSql,
+    SqlContainsNul,
     #[error(transparent)]
     Encode(Arc<dyn Error + Send + Sync>),
     #[error(
