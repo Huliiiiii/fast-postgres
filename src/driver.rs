@@ -25,7 +25,7 @@ use self::session::{Session, SessionStep, WriteAction};
 pub(crate) const RESULT_QUEUE_CAPACITY: usize = 2;
 /// Maximum number of requests in one connection's input queue.
 const MAX_QUEUED: usize = 32;
-/// Maximum number of bytes per socket read.
+/// Chunk size for blocking reads and receive buffer growth.
 const READ_CHUNK_SIZE: usize = 8 * 1024;
 
 pub(crate) enum RowColumns {
@@ -322,7 +322,8 @@ impl SessionDriver {
             // Limit the number of I/O events that can delay a queued request.
             const IO_BUDGET: u8 = 8;
             let mut io_budget = IO_BUDGET;
-            let mut chunk = [0; READ_CHUNK_SIZE];
+            // The extra byte lets Tokio recognize an 8 KiB read as a short read on Linux.
+            let mut chunk = [0; READ_CHUNK_SIZE + 1];
             let mut read_first = false;
             let mut controls_open = true;
             let mut timer_deadline = None;
