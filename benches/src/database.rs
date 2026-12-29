@@ -2,13 +2,20 @@ use std::env;
 use std::error::Error;
 #[cfg(feature = "diesel-sync")]
 use std::fmt::Write as _;
-use std::time::Instant;
-
-use tokio::net::TcpStream;
-#[cfg(unix)]
-use tokio::net::UnixStream;
+use std::fs;
+use std::path::Path;
 use tokio_postgres::config::{Host, SslMode};
-use tokio_util::compat::TokioAsyncReadCompatExt;
+
+pub(super) const FORCE_GENERIC_PLAN: &str = "SET plan_cache_mode = force_generic_plan";
+pub(super) const CHECK_TRANSPORT: &str = "SELECT inet_client_addr() IS NULL AS unix_socket";
+
+pub(super) fn assert_transport(database: &Database, driver: &str, unix_socket: bool) {
+    assert_eq!(
+        unix_socket,
+        database.socket_directory.is_some(),
+        "{driver} did not use the selected transport",
+    );
+}
 
 pub type BenchResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -151,39 +158,7 @@ impl Database {
         Ok(conninfo)
     }
 
-    #[cfg(feature = "diesel-sync")]
-    pub fn connect_diesel(&self) -> BenchResult<diesel::pg::PgConnection> {
-        use diesel::Connection;
-
-        Ok(diesel::pg::PgConnection::establish(
-            &self.libpq_conninfo()?,
-        )?)
-    }
-
-    pub async fn connect_fast(&self) -> BenchResult<fast_postgres::Client> {
-        let config = fast_postgres::StartupConfig {
-            user: self.user.clone(),
-            database: self.name.clone(),
-            password: self.password.clone(),
-        };
-        let sleep_until = |deadline: Instant| tokio::time::sleep_until(deadline.into());
-
-        #[cfg(unix)]
-        if let Some(path) = self.socket_path() {
-            let socket = UnixStream::connect(path).await?;
-            let (client, driver) = config.connect_on(socket.compat(), sleep_until).await?;
-            tokio::spawn(driver);
-            return Ok(client);
-        }
-
-        let socket = TcpStream::connect((self.host.as_str(), self.port)).await?;
-        socket.set_nodelay(true)?;
-        let (client, driver) = config.connect_on(socket.compat(), sleep_until).await?;
-        tokio::spawn(driver);
-        Ok(client)
-    }
-
-    fn tokio_config(&self) -> tokio_postgres::Config {
+    pub fn tokio_config(&self) -> tokio_postgres::Config {
         let mut config = tokio_postgres::Config::new();
         if let Some(directory) = &self.socket_directory {
             config.host(directory);
@@ -201,40 +176,73 @@ impl Database {
         config
     }
 
-    #[cfg(feature = "diesel-sync")]
-    pub fn connect_postgres(&self) -> BenchResult<postgres::Client> {
-        Ok(postgres::Config::from(self.tokio_config()).connect(postgres::NoTls)?)
-    }
-
     pub async fn connect_tokio(&self) -> BenchResult<tokio_postgres::Client> {
         let (client, driver) = self.tokio_config().connect(tokio_postgres::NoTls).await?;
         tokio::spawn(async move { driver.await.expect("tokio-postgres connection failed") });
         Ok(client)
     }
+}
 
-    pub fn zero_options(&self) -> zero_postgres::Opts {
-        zero_postgres::Opts {
-            // zero-postgres combines this field with the port to form a socket address.
-            host: if self.host.contains(':') {
-                format!("[{}]", self.host)
-            } else {
-                self.host.clone()
-            },
-            socket: self.socket_path.clone(),
-            port: self.port,
-            user: self.user.clone(),
-            database: Some(self.name.clone()),
-            password: self.password.clone(),
-            upgrade_to_unix_socket: false,
-            client_timeout: zero_postgres::ClientTimeout {
-                query: None,
-                ..Default::default()
-            },
-            ..Default::default()
-        }
+pub(super) async fn verify_local_server(client: &tokio_postgres::Client) -> BenchResult<()> {
+    let Some(cpu) = env::var_os("FAST_POSTGRES_BENCH_LOCAL_CPU") else {
+        return Ok(());
+    };
+    let cpu = cpu.to_str().ok_or("invalid local CPU")?;
+    let row = client
+        .query_one(
+            "SELECT current_setting('data_directory'),
+                    current_setting('server_version_num')::int / 10000, pg_backend_pid()",
+            &[],
+        )
+        .await?;
+    let directory: &str = row.get(0);
+    let major: i32 = row.get(1);
+    let backend: i32 = row.get(2);
+    let data = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".pg/19")
+        .canonicalize()?;
+    if major != 19 || Path::new(directory) != data {
+        return Err(format!(
+            "expected PostgreSQL 19 at {}, got PostgreSQL {major} at {directory}",
+            data.display()
+        )
+        .into());
     }
 
-    pub async fn connect_zero(&self) -> BenchResult<zero_postgres::tokio::Conn> {
-        Ok(zero_postgres::tokio::Conn::new(self.zero_options()).await?)
+    let pid = fs::read_to_string(data.join("postmaster.pid"))?;
+    let server = pid
+        .lines()
+        .next()
+        .ok_or("missing postmaster PID")?
+        .parse::<i32>()?;
+    for pid in [server, backend] {
+        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+        let cpus = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+            .ok_or("missing PostgreSQL CPU affinity")?;
+        if cpus.trim() != cpu {
+            return Err(format!("PostgreSQL process {pid} must run on CPU {cpu}").into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn print_server_settings(client: &tokio_postgres::Client) {
+    client.batch_execute(FORCE_GENERIC_PLAN).await.unwrap();
+    let rows = client
+        .query(
+            "SELECT name, setting FROM pg_catalog.pg_settings WHERE name IN (
+                 'server_version', 'shared_buffers', 'jit', 'plan_cache_mode',
+                 'fsync', 'synchronous_commit', 'checkpoint_timeout', 'max_wal_size'
+             ) ORDER BY name",
+            &[],
+        )
+        .await
+        .unwrap();
+    for row in rows {
+        let name: &str = row.get(0);
+        let value: &str = row.get(1);
+        println!("{name},{value}");
     }
 }

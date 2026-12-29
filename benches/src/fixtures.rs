@@ -1,13 +1,21 @@
-use jiff::{
-    SignedDuration,
-    civil::{Date, datetime},
-    tz::Offset,
-};
+use jiff::{Timestamp, civil::Date};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
+use tokio_postgres::{Transaction, binary_copy::BinaryCopyInWriter, types::Type};
 
-use crate::reads::{CatalogNarrowRow, CatalogWideRow, RentalHistoryRow, WideTextRow};
+use crate::reads::{DoubleMixedRow, MixedRow, WideTextRow};
 
-pub(super) const FILM_COUNT: i32 = 10_000;
-const WIDE_TEXT_BYTES: usize = 4_096;
+pub(super) const ROW_COUNT: i32 = 20_000;
+const SEED: u64 = 0x5047_0003_0000_0000;
+
+pub(super) fn windows(rows: i32, count: usize) -> Vec<[i32; 2]> {
+    let mut rng = StdRng::seed_from_u64(SEED);
+    (0..count)
+        .map(|_| {
+            let start = rng.random_range(1..=ROW_COUNT - rows + 1);
+            [start, start + rows - 1]
+        })
+        .collect()
+}
 
 pub(super) async fn prepare(
     client: &mut tokio_postgres::Client,
@@ -16,133 +24,133 @@ pub(super) async fn prepare(
     transaction
         .batch_execute("SET LOCAL search_path = pg_catalog")
         .await?;
-    let schema = transaction
-        .query_opt(
-            "SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace
-         WHERE nspname = 'fast_postgres_bench'",
+    let exists = transaction
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'fast_postgres_bench')",
             &[],
         )
-        .await?;
+        .await?
+        .get::<_, bool>(0);
 
-    if let Some(schema) = schema {
-        if schema.get::<_, Option<&str>>(0) != Some("fast-postgres benchmark fixtures v2") {
-            return Err(
-                "incompatible fast_postgres_bench fixtures, use a fresh benchmark database".into(),
-            );
-        }
-        let row = transaction
-            .query_one(
-                "SELECT (SELECT count(*) FROM fast_postgres_bench.catalog) = $1
-                AND (SELECT count(*) FROM fast_postgres_bench.rental_history) = $1
-                AND (SELECT count(*) FROM fast_postgres_bench.wide_text) = $1
-                AND (SELECT count(*) = 3 FROM pg_class
-                     WHERE relnamespace = 'fast_postgres_bench'::regnamespace
-                       AND relname IN ('catalog', 'rental_history', 'wide_text')
-                       AND relkind = 'r' AND relpersistence = 'p')
-                AND (SELECT attstorage = 'p' FROM pg_attribute
-                     WHERE attrelid = 'fast_postgres_bench.wide_text'::regclass
-                       AND attname = 'description')",
-                &[&i64::from(FILM_COUNT)],
-            )
-            .await?;
-        if row.get::<_, Option<bool>>(0) != Some(true) {
-            return Err(
-                "unexpected table persistence, row counts or text storage in fast_postgres_bench"
-                    .into(),
-            );
-        }
-    } else {
+    if !exists {
         transaction
             .batch_execute(include_str!("fixtures.sql"))
+            .await?;
+        populate(&transaction).await?;
+        transaction
+            .batch_execute(
+                "ANALYZE fast_postgres_bench.mixed; ANALYZE fast_postgres_bench.wide_text",
+            )
             .await?;
     }
     transaction.commit().await?;
     Ok(())
 }
 
-fn film_title(film_id: i32) -> String {
-    format!("The Projectionist's Journal {film_id:04}")
+async fn populate(transaction: &Transaction<'_>) -> crate::database::BenchResult<()> {
+    let sink = transaction
+        .copy_in("COPY fast_postgres_bench.mixed FROM STDIN BINARY")
+        .await?;
+    let group = [
+        Type::INT4,
+        Type::TEXT,
+        Type::DATE,
+        Type::INT2,
+        Type::INT8,
+        Type::TIMESTAMPTZ,
+        Type::BOOL,
+        Type::FLOAT8,
+        Type::BYTEA,
+    ];
+    let types = [vec![Type::INT4], group.to_vec(), group.to_vec()].concat();
+    let mut writer = std::pin::pin!(BinaryCopyInWriter::new(sink, &types));
+    for position in 1..=ROW_COUNT {
+        let row = double_mixed_row(position);
+        writer
+            .as_mut()
+            .write(&[
+                &position, &row.0, &row.1, &row.2, &row.3, &row.4, &row.5, &row.6, &row.7, &row.8,
+                &row.9, &row.10, &row.11, &row.12, &row.13, &row.14, &row.15, &row.16, &row.17,
+            ])
+            .await?;
+    }
+    writer.finish().await?;
+
+    let sink = transaction
+        .copy_in("COPY fast_postgres_bench.wide_text FROM STDIN BINARY")
+        .await?;
+    let mut writer = std::pin::pin!(BinaryCopyInWriter::new(sink, &[Type::INT4, Type::TEXT]));
+    for position in 1..=ROW_COUNT {
+        let (text,) = wide_text_row(position);
+        writer.as_mut().write(&[&position, &text]).await?;
+    }
+    writer.finish().await?;
+    Ok(())
 }
 
-pub(super) fn rental_history_row(position: i32) -> RentalHistoryRow {
-    let film_id = FILM_COUNT + 1 - position;
-    let return_date = if film_id % 3 == 1 {
-        None
+fn random_text(rng: &mut StdRng, bytes: usize) -> String {
+    let mut text = String::with_capacity(bytes);
+    let multibyte = rng.random::<bool>();
+    while text.len() < bytes {
+        let remaining = bytes - text.len();
+        let ch = if multibyte && remaining >= 3 && rng.random_ratio(1, 4) {
+            rng.random_range('一'..='鿿')
+        } else {
+            rng.random_range(' '..='~')
+        };
+        text.push(ch);
+    }
+    text
+}
+
+fn mixed_group(position: i32, group: u64) -> MixedRow {
+    // The second group permutes the first group's widths and NULLs across the full table.
+    let shape_position = if group == 1 {
+        position
     } else {
-        let day = 1 + film_id % 28;
-        Some(format!("2024-01-{day:02}"))
+        (position * 7_919) % ROW_COUNT + 1
     };
-    (FILM_COUNT + 2 * film_id, film_title(film_id), return_date)
-}
-
-pub(super) fn catalog_narrow_row(position: i32) -> CatalogNarrowRow {
-    let (
-        id,
-        title,
-        _,
-        release_date,
-        latest_open_rental_id,
-        _,
-        _,
-        length,
-        _,
-        _,
-        last_update,
-        is_available,
-    ) = catalog_wide_row(position);
+    let mut shape = StdRng::seed_from_u64(SEED + shape_position as u64);
+    let text_bytes = shape.random_range(8..=128);
+    let binary_bytes = shape.random_range(8..=64);
+    let present = shape.random_ratio(2, 3);
+    let mut rng = StdRng::seed_from_u64(SEED + group * ROW_COUNT as u64 + position as u64);
+    let date = Date::new(
+        rng.random_range(1980..=2030),
+        rng.random_range(1..=12),
+        rng.random_range(1..=28),
+    )
+    .unwrap();
+    let timestamp =
+        Timestamp::from_microsecond(rng.random_range(0..2_000_000_000_000_000)).unwrap();
+    let mut bytes = vec![0; binary_bytes];
+    rng.fill(&mut bytes[..]);
     (
-        id,
-        title,
-        release_date,
-        length,
-        latest_open_rental_id,
-        last_update,
-        is_available,
+        rng.random(),
+        random_text(&mut rng, text_bytes),
+        date,
+        rng.random(),
+        present.then(|| rng.random()),
+        timestamp,
+        rng.random(),
+        rng.random_range(-1_000.0..1_000.0),
+        bytes,
     )
 }
 
-pub(super) fn catalog_wide_row(position: i32) -> CatalogWideRow {
-    let description =
-        format!("Film {position:04} follows a projectionist preparing for the last screening.");
-    let latest_open_rental_id = if position % 3 == 1 {
-        Some(5_000 + i64::from(position))
-    } else {
-        None
-    };
-    let rating = ["G", "PG", "PG-13", "R"][(position as usize - 1) % 4];
-    let release_date = Date::new(
-        (1980 + position % 40) as i16,
-        (1 + position % 12) as i8,
-        (1 + position % 28) as i8,
-    )
-    .expect("catalog fixture release dates use valid years, months, and days");
-    let start = Offset::UTC
-        .to_timestamp(datetime(2024, 1, 1, 0, 0, 0, 0))
-        .expect("the start of 2024 is a valid UTC timestamp");
-    let interval = SignedDuration::from_mins(1) + SignedDuration::from_micros(1);
-    let last_update = start + position * interval;
+pub(super) fn mixed_row(position: i32) -> MixedRow {
+    mixed_group(position, 1)
+}
 
+pub(super) fn double_mixed_row(position: i32) -> DoubleMixedRow {
+    let a = mixed_row(position);
+    let b = mixed_group(position, 2);
     (
-        position,
-        film_title(position),
-        description,
-        release_date,
-        latest_open_rental_id,
-        3 + position % 7,
-        99 + position % 5 * 100,
-        (60 + position % 120) as i16,
-        999 + position % 31 * 100,
-        rating.to_owned(),
-        last_update,
-        latest_open_rental_id.is_none(),
+        a.0, a.1, a.2, a.3, a.4, a.5, a.6, a.7, a.8, b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8,
     )
 }
 
 pub(super) fn wide_text_row(position: i32) -> WideTextRow {
-    let seed = "The booth clock ticks as the projectionist rewinds the last reel. ";
-    let mut description = format!("[{position:03}]\n");
-    let body_bytes = WIDE_TEXT_BYTES - description.len();
-    let body = seed.repeat(body_bytes.div_ceil(seed.len()));
-    description.push_str(&body[..body_bytes]);
-    (description,)
+    let mut rng = StdRng::seed_from_u64(SEED + 3 * ROW_COUNT as u64 + position as u64);
+    (random_text(&mut rng, 4_096),)
 }

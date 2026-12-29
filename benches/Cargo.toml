@@ -7,6 +7,7 @@ publish = false
 [workspace]
 
 [features]
+count-allocations = []
 diesel-async = ["dep:diesel", "dep:diesel-async", "dep:jiff-diesel"]
 diesel-sync = ["dep:diesel", "diesel/postgres", "dep:jiff-diesel", "dep:postgres", "dep:pq-sys", "zero-postgres/sync"]
 
@@ -16,7 +17,7 @@ path = "src/postgres.rs"
 harness = false
 
 [dependencies]
-diesel = { version = "2.4.0", default-features = false, features = ["postgres_backend"], optional = true }
+diesel = { version = "2.4.0", default-features = false, features = ["postgres_backend", "32-column-tables"], optional = true }
 diesel-async = { version = "0.10.0", default-features = false, features = ["postgres"], optional = true }
 jiff-diesel = { version = "1.0.1", default-features = false, features = ["postgres"], optional = true }
 # 0.19.15 requires a newer tokio-postgres than the asynchronous baseline.
@@ -29,6 +30,7 @@ futures-util = "0.3.34"
 jiff = { version = "1.1.0", default-features = false }
 jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] }
 mimalloc = "0.1.52"
+rand = { version = "0.10.4", default-features = false, features = ["std_rng"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1.54.1", features = ["net", "rt-multi-thread", "time"] }
 tokio-postgres = "0.7.18"
@@ -41,3 +43,6 @@ libc = "0.2.191"
 
 [target.'cfg(windows)'.dev-dependencies]
 winapi = { version = "0.3.9", features = ["minwindef", "processthreadsapi"] }
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "powerpc64", target_arch = "loongarch64")))'.dev-dependencies]
+perf-event = { version = "0.4.9", default-features = false }

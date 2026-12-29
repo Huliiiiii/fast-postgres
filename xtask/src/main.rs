@@ -1,31 +1,18 @@
 mod bench;
 
-use std::process::ExitCode;
-
-use clap::{Parser, Subcommand};
+use clap::Parser;
 
 #[derive(Parser)]
 #[command(name = "cargo x")]
-struct Xtask {
-    #[command(subcommand)]
-    task: Task,
-}
-
-#[derive(Subcommand)]
-enum Task {
+enum Xtask {
     /// Run independent PostgreSQL benchmark cases in paired, balanced rounds.
     Bench(bench::Args),
 }
 
-fn main() -> ExitCode {
-    let result = match Xtask::parse().task {
-        Task::Bench(args) => bench::run(args),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error:#}");
-            ExitCode::FAILURE
-        }
-    }
+fn main() -> anyhow::Result<()> {
+    let Xtask::Bench(args) = Xtask::parse();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(bench::run(args))
 }
