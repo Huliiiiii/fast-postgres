@@ -30,7 +30,7 @@ impl<'client, 'statement, 'params, P: ParameterTypes> Query<'client, 'statement,
     }
 
     /// Submits the query and yields a stream of decoded rows.
-    pub fn decode<T, F>(
+    pub fn decode_with<T, F>(
         self,
         decode: F,
     ) -> impl Future<Output = Result<Rows<'client, F>, SubmitError>>

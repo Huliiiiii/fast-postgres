@@ -572,7 +572,7 @@ mod tests {
 
         for _ in 0..MAX_QUEUED {
             assert!(matches!(
-                pin!(client.query::<()>("SELECT 1", ()).decode(|_| Ok(()))).poll(&mut cx),
+                pin!(client.query::<()>("SELECT 1", ()).decode_with(|_| Ok(()))).poll(&mut cx),
                 Poll::Ready(Ok(_))
             ));
         }
@@ -591,7 +591,7 @@ mod tests {
             pin!(
                 client
                     .query::<(FailingParameter,)>("SELECT $1", ((),))
-                    .decode(|_| Ok(()))
+                    .decode_with(|_| Ok(()))
             )
             .poll(&mut cx),
             Poll::Ready(Err(SubmitError::Closed))
@@ -612,7 +612,7 @@ mod tests {
         }
 
         assert!(matches!(
-            pin!(client.query::<()>("SELECT 1", ()).decode(|_| Ok(()))).poll(&mut cx),
+            pin!(client.query::<()>("SELECT 1", ()).decode_with(|_| Ok(()))).poll(&mut cx),
             Poll::Ready(Ok(_))
         ));
     }

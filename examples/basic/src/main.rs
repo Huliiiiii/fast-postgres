@@ -57,7 +57,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .await?;
     let mut pending = client
         .query_prepared(&by_status, (false,))
-        .decode(|row| {
+        .decode_with(|row| {
             let title: &str = row.try_get(1)?;
             Ok(Task {
                 id: row.try_get(0)?,

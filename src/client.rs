@@ -76,7 +76,7 @@ impl Client {
     /// async fn query(client: &Client) -> Result<(), QueryError> {
     ///     let rows = client
     ///         .query::<(Int4,)>("SELECT $1", (42,))
-    ///         .decode(|row| row.try_get::<i32>(0))
+    ///         .decode_with(|row| row.try_get::<i32>(0))
     ///         .await?;
     ///     assert_eq!(rows.try_collect::<Vec<_>>().await?, [42]);
     ///     Ok(())
@@ -121,7 +121,7 @@ impl Client {
     ///         let name = String::from("Grace");
     ///         client
     ///             .query_prepared(&stmt, (42, Some(name.as_str())))
-    ///             .decode(|row| {
+    ///             .decode_with(|row| {
     ///                 Ok((row.try_get::<i32>(0)?, row.try_get::<Option<String>>(1)?))
     ///             })
     ///             .await?

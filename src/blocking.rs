@@ -86,11 +86,11 @@ pub struct Query<'client, 'statement, 'params, S, P: ParameterTypes> {
 
 impl<'client, S: Read + Write, P: ParameterTypes> Query<'client, '_, '_, S, P> {
     /// Queues the query and returns an iterator that calls `decode` for each row.
-    pub fn decode<T, F>(self, decode: F) -> Result<Rows<'client, S, F>, SubmitError>
+    pub fn decode_with<T, F>(self, decode: F) -> Result<Rows<'client, S, F>, SubmitError>
     where
         F: for<'row> FnMut(wire::Row<'row>) -> Result<T, wire::DecodeError>,
     {
-        let rows = self.driver.run(self.query.decode(decode))?;
+        let rows = self.driver.run(self.query.decode_with(decode))?;
         Ok(Rows {
             rows,
             driver: DriverGuard(self.driver),

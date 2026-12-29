@@ -286,7 +286,7 @@ fn blocking_collect_all_preserves_the_decode_error_after_completion_or_disconnec
         for sql in [QUERY, SECOND_QUERY] {
             let error = client
                 .query::<()>(sql, ())
-                .decode(|row| row.try_get::<String>(0))
+                .decode_with(|row| row.try_get::<String>(0))
                 .unwrap()
                 .collect_all()
                 .unwrap_err();
@@ -336,7 +336,7 @@ fn a_blocking_prepared_query_reports_a_server_error_after_decoding_a_row() {
         let statement = client.prepare::<()>(QUERY).unwrap();
         let error = client
             .query_prepared(&statement, ())
-            .decode(|row| {
+            .decode_with(|row| {
                 let value = row.try_get::<i32>(0)?;
                 assert_eq!(value, 12);
                 row_tx.send(()).unwrap();
@@ -738,7 +738,7 @@ fn a_query_decodes_utf8_without_a_startup_client_encoding_report() {
             let client = connect(address, &driver_tx).await.unwrap();
             let mut rows = client
                 .query::<()>(QUERY, ())
-                .decode(|row| row.try_get::<String>(0))
+                .decode_with(|row| row.try_get::<String>(0))
                 .await
                 .unwrap();
             assert_eq!(rows.next().await.unwrap().unwrap(), VALUE);
@@ -993,7 +993,7 @@ fn cancelled_begin_rolls_back_before_the_connection_resumes_queries() {
             rollback_seen_rx.await.unwrap();
             let rows = client
                 .query::<()>("UPDATE items SET value = 1", ())
-                .decode(|_| Ok(()))
+                .decode_with(|_| Ok(()))
                 .await
                 .unwrap();
             query_queued_tx.send(()).unwrap();
@@ -1300,7 +1300,7 @@ fn an_undispatched_query_reports_the_cleanup_error_that_retired_the_session() {
             drop(client.transaction().await.unwrap());
             let rows = client
                 .query::<()>("SELECT 1", ())
-                .decode(|_| Ok(()))
+                .decode_with(|_| Ok(()))
                 .await
                 .unwrap();
             query_queued_tx.send(()).unwrap();
@@ -1391,12 +1391,12 @@ fn a_later_query_can_read_a_large_row_and_discard_the_rest_while_an_earlier_resu
             let client = connect(address, &driver_tx).await.unwrap();
             let mut first = client
                 .query::<()>(FIRST, ())
-                .decode(|row| row.try_get::<i32>(0))
+                .decode_with(|row| row.try_get::<i32>(0))
                 .await
                 .unwrap();
             let mut second = client
                 .query::<()>(SECOND, ())
-                .decode(|row| {
+                .decode_with(|row| {
                     let value = row.try_get::<&str>(0)?;
                     Ok((value.len(), value.as_bytes().first().copied()))
                 })
@@ -1454,7 +1454,7 @@ fn prepared_statements_reuse_returning_columns_for_binary_rows() {
             for (parameter, expected) in [("foo", 3), ("quux", 4)] {
                 let mut rows = client
                     .query_prepared(&statement, (parameter,))
-                    .decode(|row| {
+                    .decode_with(|row| {
                         assert_eq!(row.columns()[0].name(), "value");
                         row.try_get::<i32>(0)
                     })
@@ -1620,7 +1620,9 @@ fn a_prepared_command_with_no_result_columns_returns_an_empty_stream() {
                 .unwrap();
             let mut rows = client
                 .query_prepared(&statement, ())
-                .decode::<(), _>(|_| panic!("an UPDATE without RETURNING must not decode a row"))
+                .decode_with::<(), _>(|_| {
+                    panic!("an UPDATE without RETURNING must not decode a row")
+                })
                 .await
                 .unwrap();
             assert!(rows.next().await.is_none());
@@ -1756,7 +1758,7 @@ fn row_stream_delivers_complete_rows_as_a_fragmented_response_arrives() {
             let client = connect(address, &driver_tx).await.unwrap();
             let mut rows = client
                 .query::<()>(QUERY, ())
-                .decode(|row| row.try_get::<i32>(0))
+                .decode_with(|row| row.try_get::<i32>(0))
                 .await
                 .unwrap();
             assert_eq!(rows.next().await.unwrap().unwrap(), 12);
@@ -1868,7 +1870,7 @@ fn query_decoding_reports_the_reason_a_column_could_not_be_decoded() {
             ] {
                 let mut rows = client
                     .query::<()>(query, ())
-                    .decode(|row| {
+                    .decode_with(|row| {
                         if expected == DecodeErrorKind::ValueDecode {
                             assert_eq!(row.try_get::<Option<String>>(0).unwrap(), None);
                         }
@@ -2082,7 +2084,7 @@ fn mapper_error_stops_decoding_and_allows_a_followup_query() {
             let client = connect(address, &driver_tx).await.unwrap();
             let mut rows = client
                 .query::<()>(QUERY, ())
-                .decode(|row| {
+                .decode_with(|row| {
                     let value = row.try_get::<i32>(0)?;
                     match value {
                         2 => Err(DecodeError::custom(RejectedRow)),
@@ -2142,7 +2144,7 @@ fn discard_skips_unread_returning_rows_and_waits_for_the_affected_count() {
             let client = connect(address, &driver_tx).await.unwrap();
             let mut rows = client
                 .query::<()>(QUERY, ())
-                .decode(|row| {
+                .decode_with(|row| {
                     let value = row.try_get::<i32>(0)?;
                     assert_ne!(value, 2, "discard must skip the unread row");
                     Ok(value)
@@ -2196,7 +2198,7 @@ fn discard_reports_the_update_outcome_after_a_mapper_error() {
                 let client = connect(address, &driver_tx).await.unwrap();
                 let mut rows = client
                     .query::<()>(QUERY, ())
-                    .decode(|row| {
+                    .decode_with(|row| {
                         let value = row.try_get::<i32>(0)?;
                         if value == 2 {
                             return Err(DecodeError::custom("mapper rejected the row"));
@@ -2269,7 +2271,7 @@ fn an_invalid_row_is_reported_without_calling_the_mapper() {
             let client = connect(address, &driver_tx).await.unwrap();
             let mut rows = client
                 .query::<()>(QUERY, ())
-                .decode::<(), _>(|_| panic!("mapper received an invalid row"))
+                .decode_with::<(), _>(|_| panic!("mapper received an invalid row"))
                 .await
                 .unwrap();
             assert!(matches!(
@@ -2351,13 +2353,13 @@ fn dropping_a_queued_query_keeps_its_sql_off_the_socket() {
 
             let cancelled = client
                 .query::<()>("UPDATE items SET value = 99", ())
-                .decode(|_| Ok(()))
+                .decode_with(|_| Ok(()))
                 .await
                 .unwrap();
             drop(cancelled);
             let sentinel = client
                 .query::<()>("UPDATE items SET value = 2", ())
-                .decode(|_| Ok(()))
+                .decode_with(|_| Ok(()))
                 .await
                 .unwrap();
             sentinel_queued_tx.send(()).unwrap();
@@ -2451,7 +2453,7 @@ fn returning_a_lease_while_sql_commit_is_in_flight_resets_and_reuses_the_connect
             lease.execute::<()>("BEGIN", ()).await.unwrap();
             let commit = lease
                 .query::<()>("COMMIT", ())
-                .decode(|_| Ok(()))
+                .decode_with(|_| Ok(()))
                 .await
                 .unwrap();
             commit_seen_rx.await.unwrap();
@@ -2572,12 +2574,12 @@ fn an_invalid_frame_length_retires_the_connection_and_reports_unknown_outcomes()
             let client = connect(address, &driver_tx).await.unwrap();
             let select = client
                 .query::<()>("SELECT value FROM items", ())
-                .decode(|_| Ok(()))
+                .decode_with(|_| Ok(()))
                 .await
                 .unwrap();
             let update = client
                 .query::<()>("UPDATE items SET value = 1", ())
-                .decode(|_| Ok(()))
+                .decode_with(|_| Ok(()))
                 .await
                 .unwrap();
 

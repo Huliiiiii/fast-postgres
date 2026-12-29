@@ -51,7 +51,7 @@ fn host_driven_connections_roll_back_and_return_to_the_pool() {
         let mut lease = pool.acquire().await.unwrap();
         let pids = lease
             .query::<()>("SELECT pg_backend_pid()", ())
-            .decode(|row| row.try_get::<i32>(0))
+            .decode_with(|row| row.try_get::<i32>(0))
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -70,7 +70,7 @@ fn host_driven_connections_roll_back_and_return_to_the_pool() {
 
         let rows = lease
             .query::<()>("SELECT count(*) FROM runtime_test", ())
-            .decode(|row| row.try_get::<i64>(0))
+            .decode_with(|row| row.try_get::<i64>(0))
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -85,7 +85,7 @@ fn host_driven_connections_roll_back_and_return_to_the_pool() {
                 "SELECT pg_backend_pid(), to_regclass('pg_temp.runtime_test') IS NULL",
                 (),
             )
-            .decode(|row| Ok((row.try_get::<i32>(0)?, row.try_get::<bool>(1)?)))
+            .decode_with(|row| Ok((row.try_get::<i32>(0)?, row.try_get::<bool>(1)?)))
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -131,7 +131,7 @@ fn assert_tokio_transport(
                     "SELECT inet_client_addr() IS NULL, ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
                     (),
                 )
-                .decode(|row| Ok((row.try_get::<bool>(0)?, row.try_get::<bool>(1)?)))
+                .decode_with(|row| Ok((row.try_get::<bool>(0)?, row.try_get::<bool>(1)?)))
                 .await?
                 .try_collect::<Vec<_>>()
                 .await?;

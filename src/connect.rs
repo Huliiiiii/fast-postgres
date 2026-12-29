@@ -291,7 +291,7 @@ impl StartupConfig {
     ///
     ///         let rows = client
     ///             .query::<()>("SELECT 42", ())
-    ///             .decode(|row| row.try_get::<i32>(0))
+    ///             .decode_with(|row| row.try_get::<i32>(0))
     ///             .await?;
     ///         assert_eq!(rows.try_collect::<Vec<_>>().await?, [42]);
     ///         Ok(())
