@@ -310,25 +310,47 @@ impl<D: RowDecoder> Rows<'_, D> {
     }
 
     /// Collects all remaining rows in order.
-    pub async fn collect_all(mut self) -> Result<Vec<D::Output>, QueryError> {
-        self.collect_remaining().await
+    pub fn collect_all(self) -> impl Future<Output = Result<Vec<D::Output>, QueryError>> {
+        async move {
+            let mut collected = Vec::new();
+            self.for_each_row(|row| collected.push(row)).await?;
+            Ok(collected)
+        }
     }
 
-    pub(crate) async fn collect_remaining(&mut self) -> Result<Vec<D::Output>, QueryError> {
-        let mut rows = Vec::new();
-        loop {
-            poll_fn(|cx| self.poll_fill_batch(cx)).await?;
-            let Some(mut frames) = self.frames.take() else {
-                return Ok(rows);
-            };
-            let columns = self.columns.as_deref();
-            while !frames.is_empty() {
-                rows.push(decode_next(
-                    &mut frames,
-                    columns,
-                    &mut self.value_ranges,
-                    &mut self.decoder,
-                )?);
+    /// Calls `consume` for each remaining row in order and waits for the command to finish.
+    ///
+    /// If decoding fails, this will return the error immediately.
+    ///
+    /// If a previous call to `next` on this stream failed to decode a row, this will return `Ok(())` immediately.
+    /// To wait for the command result in that case, call [`discard`](Self::discard).
+    pub fn for_each_row(
+        mut self,
+        consume: impl FnMut(D::Output),
+    ) -> impl Future<Output = Result<(), QueryError>> {
+        async move { self.for_each_remaining(consume).await }
+    }
+
+    // The blocking iterator needs to call discard on the same Rows after a decoding error.
+    pub(crate) fn for_each_remaining(
+        &mut self,
+        mut consume: impl FnMut(D::Output),
+    ) -> impl Future<Output = Result<(), QueryError>> {
+        async move {
+            loop {
+                poll_fn(|cx| self.poll_fill_batch(cx)).await?;
+                let Some(mut frames) = self.frames.take() else {
+                    return Ok(());
+                };
+                let columns = self.columns.as_deref();
+                while !frames.is_empty() {
+                    consume(decode_next(
+                        &mut frames,
+                        columns,
+                        &mut self.value_ranges,
+                        &mut self.decoder,
+                    )?);
+                }
             }
         }
     }

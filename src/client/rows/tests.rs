@@ -58,21 +58,46 @@ fn collect_all_resumes_from_the_current_batch() {
 }
 
 #[test]
-fn collect_all_waits_for_the_query_result() {
+fn for_each_row_reports_a_query_error_after_delivering_rows() {
     block_on(async {
         let (tx, rx) = oneshot::channel();
         let rows = Rows::new(streaming(&[&[12, 6]], rx), |row: wire::Row<'_>| {
             row.try_get::<i32>(0)
         });
-        let mut collect = pin!(rows.collect_all());
-        assert!(poll!(&mut collect).is_pending());
+        let mut seen = Vec::new();
+        let result = {
+            let mut consume = pin!(rows.for_each_row(|value| seen.push(value)));
+            assert!(poll!(&mut consume).is_pending());
 
-        let error = DatabaseError::new(b"22012", b"division by zero").unwrap();
-        tx.send(Err(error.into())).unwrap();
+            let error = DatabaseError::new(b"22012", b"division by zero").unwrap();
+            tx.send(Err(error.into())).unwrap();
+            consume.await
+        };
+
+        assert_eq!(seen, [12, 6]);
         assert!(matches!(
-            collect.await,
+            result,
             Err(QueryError::Request(RequestError::Database(error))) if error.code() == "22012"
         ));
+    });
+}
+
+#[test]
+fn for_each_row_releases_the_receiver_and_consumer_on_decode_error() {
+    block_on(async {
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let rows = Rows::new(streaming(&[&[12]], completion_rx), |row: wire::Row<'_>| {
+            row.try_get::<String>(0)
+        });
+        let (values_tx, values_rx) = mpsc::bounded(1);
+        let mut consume = pin!(rows.for_each_row(move |value| values_tx.try_send(value).unwrap()));
+
+        assert!(matches!(
+            poll!(&mut consume),
+            Poll::Ready(Err(QueryError::Decode(error))) if error.kind() == wire::DecodeErrorKind::TypeMismatch
+        ));
+        assert!(completion_tx.is_canceled());
+        assert!(values_rx.is_disconnected());
     });
 }
 

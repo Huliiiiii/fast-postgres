@@ -176,8 +176,21 @@ impl<S: Read + Write, D: RowDecoder> Rows<'_, S, D> {
     /// Collects all remaining rows in order.
     ///
     /// If decoding fails, this discards remaining rows, waits for the command result, and returns the decoding error.
-    pub fn collect_all(mut self) -> Result<Vec<D::Output>, QueryError> {
-        let result = self.driver.0.run(self.rows.collect_remaining());
+    pub fn collect_all(self) -> Result<Vec<D::Output>, QueryError> {
+        let mut rows = Vec::new();
+        self.for_each_row(|row| rows.push(row))?;
+        Ok(rows)
+    }
+
+    /// Calls `consume` for each remaining row in order.
+    ///
+    /// If decoding fails, the driver discards unread rows and waits for the command to finish.
+    /// This returns the decoding error even if the command also fails.
+    ///
+    /// If `next` already returned a decoding error on this iterator, this returns `Ok(())` immediately.
+    /// To wait for the command result in that case, call [`discard`](Self::discard).
+    pub fn for_each_row(mut self, consume: impl FnMut(D::Output)) -> Result<(), QueryError> {
+        let result = self.driver.0.run(self.rows.for_each_remaining(consume));
         if result.is_err() {
             let _ = self.discard();
         }
