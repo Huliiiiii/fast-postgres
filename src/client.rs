@@ -33,6 +33,7 @@ impl Client {
         }
     }
 
+    #[inline]
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed()
     }

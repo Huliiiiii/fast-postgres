@@ -43,6 +43,7 @@ impl<'a> Transaction<'a> {
         self.finish(driver::TransactionFinishRequest::Rollback)
     }
 
+    #[inline]
     fn finish<E: From<RequestError>>(
         self,
         request: impl FnOnce(oneshot::Sender<Result<(), E>>) -> driver::TransactionFinishRequest,

@@ -23,6 +23,7 @@ impl<S: Read + Write> Client<S> {
     }
 
     /// Returns whether the connection has closed.
+    #[inline]
     pub fn is_closed(&self) -> bool {
         self.client.is_closed()
     }

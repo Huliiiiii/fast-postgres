@@ -7,6 +7,7 @@ use postgres_types::{FromSql, Type};
 pub struct SimdText<'row>(pub &'row str);
 
 impl<'row> FromSql<'row> for SimdText<'row> {
+    #[inline]
     fn from_sql(ty: &Type, raw: &'row [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
         let text = if matches!(
             *ty,

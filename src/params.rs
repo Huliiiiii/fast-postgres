@@ -73,6 +73,7 @@ pub trait ParameterType: 'static {
     /// The estimated size of the encoded value in bytes.
     ///
     /// The client uses this hint only to reserve buffer space.
+    #[inline]
     fn size_hint(_value: &Self::Value<'_>) -> usize {
         0
     }
@@ -168,6 +169,7 @@ macro_rules! builtin_types {
                 const OID: NonZeroU32 = <Self as TypeRepr>::OID;
                 type Value<'a> = <Self as TypeRepr>::Input<'a>;
 
+                #[inline]
                 fn encode(
                     value: &Self::Value<'_>,
                     buffer: &mut BytesMut,
@@ -175,6 +177,7 @@ macro_rules! builtin_types {
                     value.to_sql(&Self::PG_TYPE, buffer)
                 }
 
+                #[inline]
                 fn size_hint($value: &Self::Value<'_>) -> usize {
                     $size_hint
                 }
@@ -304,6 +307,7 @@ impl<T: ParameterType> ParameterType for Nullable<T> {
         }
     }
 
+    #[inline]
     fn size_hint(value: &Self::Value<'_>) -> usize {
         value.as_ref().map_or(0, T::size_hint)
     }

@@ -42,10 +42,12 @@ impl ColumnMeta {
         }
     }
 
+    #[inline]
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    #[inline]
     pub fn type_oid(&self) -> u32 {
         self.type_oid
     }
@@ -267,12 +269,14 @@ impl<'row> Row<'row> {
         })
     }
 
+    #[inline]
     pub fn columns(&self) -> &'row [ColumnMeta] {
         self.columns
     }
 
     /// Returns the raw value at the zero-based column index.
     /// `None` means SQL `NULL`.
+    #[inline]
     fn try_get_raw(&self, index: usize) -> Result<Option<&'row [u8]>, DecodeError> {
         let range = self
             .value_ranges
@@ -448,6 +452,7 @@ impl RowFrames {
     /// # Panics
     ///
     /// Panics if the batch has no unread rows.
+    #[inline]
     pub(crate) fn next_row(&mut self) -> &[u8] {
         let length_start = self.offset + 1;
         let body_start = self.offset + HEADER_LEN;

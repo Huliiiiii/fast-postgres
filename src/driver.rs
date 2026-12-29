@@ -237,6 +237,7 @@ pub(crate) struct DriverHandle {
 }
 
 impl DriverHandle {
+    #[inline]
     pub(crate) fn is_closed(&self) -> bool {
         self.connection_state.closed.load(Ordering::Relaxed)
     }
