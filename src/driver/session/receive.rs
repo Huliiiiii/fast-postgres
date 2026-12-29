@@ -1,5 +1,6 @@
 use asyncband::mpsc;
 use bytes::{Buf, BytesMut};
+use futures_channel::oneshot;
 use postgres_protocol::message::backend::DATA_ROW_TAG;
 
 use crate::driver;
@@ -204,13 +205,12 @@ impl BackendReceiver {
         );
     }
 
-    /// Groups consecutive complete `DataRow` frames into one event for the query's row stream.
-    /// If `row_events_tx` is `None`, it will skips the frames without building an event.
-    pub(super) fn deliver_rows(
+    /// Takes consecutive complete `DataRow` frames, skipping storage for discarded rows.
+    pub(super) fn take_rows(
         &mut self,
-        row_events_tx: Option<&mpsc::BoundedSender<driver::RowStreamEvent>>,
         first_frame_bytes: usize,
-    ) {
+        wants_rows: bool,
+    ) -> Option<wire::RowFrames> {
         assert!(
             (wire::HEADER_LEN..=self.buffer.len()).contains(&first_frame_bytes),
             "the first row frame length must include its header and fit in the receive buffer"
@@ -229,10 +229,10 @@ impl BackendReceiver {
             batch_bytes += next_len;
         }
 
-        let Some(row_events_tx) = row_events_tx else {
+        if !wants_rows {
             self.buffer.advance(batch_bytes);
-            return;
-        };
+            return None;
+        }
         let frames = if batch_bytes >= self.backing_capacity.div_ceil(2) {
             wire::RowFrames::shared(self.buffer.split_to(batch_bytes).freeze())
         } else {
@@ -240,7 +240,78 @@ impl BackendReceiver {
             self.buffer.advance(batch_bytes);
             frames
         };
-        self.deliver_row_event(row_events_tx, driver::RowStreamEvent::Rows(frames));
+        Some(frames)
+    }
+}
+
+impl driver::QueryOutput {
+    pub(super) fn has_batch(&self) -> bool {
+        matches!(self, Self::Initial { rows: Some(rows), .. } if rows.batch.is_some())
+    }
+
+    pub(super) fn deliver(
+        &mut self,
+        receiver: &mut BackendReceiver,
+        event: driver::RowStreamEvent,
+    ) {
+        if let Self::Initial { rows, .. } = self {
+            let Some(rows) = rows else { return };
+            match event {
+                driver::RowStreamEvent::Columns(columns)
+                    if rows.columns.is_none() && rows.batch.is_none() =>
+                {
+                    rows.columns = Some(columns);
+                    return;
+                }
+                driver::RowStreamEvent::Rows(batch) if rows.batch.is_none() => {
+                    rows.batch = Some(batch);
+                    return;
+                }
+                _ => self.start_streaming(receiver),
+            }
+        }
+
+        if let Self::Streaming {
+            row_events_tx: Some(tx),
+            ..
+        } = self
+        {
+            receiver.deliver_row_event(tx, event);
+        }
+    }
+
+    pub(super) fn start_streaming(&mut self, receiver: &mut BackendReceiver) {
+        if self.is_canceled() {
+            self.discard_rows();
+            return;
+        }
+
+        let (row_events_tx, row_events_rx) = mpsc::bounded(driver::RESULT_QUEUE_CAPACITY);
+        if let Self::Initial {
+            rows: Some(rows), ..
+        } = self
+        {
+            if let Some(columns) = rows.columns.take() {
+                receiver
+                    .deliver_row_event(&row_events_tx, driver::RowStreamEvent::Columns(columns));
+            }
+            if let Some(batch) = rows.batch.take() {
+                receiver.deliver_row_event(&row_events_tx, driver::RowStreamEvent::Rows(batch));
+            }
+        }
+
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let streaming = Self::Streaming {
+            row_events_tx: Some(row_events_tx),
+            completion_tx,
+        };
+        let Self::Initial { response_tx, .. } = std::mem::replace(self, streaming) else {
+            unreachable!("only a query awaiting its first response can switch to streaming");
+        };
+        let _ = response_tx.send(driver::QueryResponse::Stream {
+            row_events_rx,
+            completion_rx,
+        });
     }
 }
 
@@ -266,7 +337,7 @@ mod tests {
         chunk[remaining] = b'Z';
         backend_receiver.append(&chunk[..=remaining]).unwrap();
 
-        backend_receiver.deliver_rows(None, row_length);
+        backend_receiver.take_rows(row_length, false);
         backend_receiver.release_large_buffer();
 
         backend_receiver.append(b"\0\0\0\x05I").unwrap();

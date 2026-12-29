@@ -103,8 +103,7 @@ impl Session {
         self.backend_receiver.discard_delivery();
         for flight in self.flights.iter_mut() {
             let InFlight::Query {
-                row_events_tx,
-                completion_tx,
+                output,
                 drain_deadline,
                 ..
             } = &mut flight.kind
@@ -112,7 +111,7 @@ impl Session {
                 continue;
             };
 
-            let abandoned = completion_tx.is_canceled() || drain_deadline.is_some();
+            let abandoned = output.is_canceled() || drain_deadline.is_some();
             // Once a query starts writing, the driver must finish it and drain the response.
             if flight.maybe_sent && abandoned {
                 *drain_deadline = Some(
@@ -120,7 +119,7 @@ impl Session {
                         .map_or(lease_drain_deadline, |time| time.min(lease_drain_deadline)),
                 );
             }
-            *row_events_tx = None;
+            output.discard_rows();
         }
         self.start_cleanup_deadline(|| now);
     }

@@ -37,8 +37,10 @@ fn stage_query(
         bytes: Bytes::from_static(b"request"),
         command: driver::RequestCommand::Query {
             named_statement: None,
-            row_events_tx: None,
-            completion_tx,
+            output: driver::QueryOutput::Streaming {
+                row_events_tx: None,
+                completion_tx,
+            },
         },
     }));
     session.advance(|| now).unwrap();
@@ -139,8 +141,10 @@ fn malformed_messages_gain_operation_context_only_after_a_request_starts_writing
             bytes: Bytes::from_static(b"request"),
             command: driver::RequestCommand::Query {
                 named_statement: None,
-                row_events_tx: None,
-                completion_tx,
+                output: driver::QueryOutput::Streaming {
+                    row_events_tx: None,
+                    completion_tx,
+                },
             },
         }));
         session.advance(|| now).unwrap();
@@ -183,8 +187,10 @@ fn an_older_ready_and_a_partial_request_error_reach_their_own_queries() {
             bytes: Bytes::from_static(b"request"),
             command: driver::RequestCommand::Query {
                 named_statement: None,
-                row_events_tx: None,
-                completion_tx,
+                output: driver::QueryOutput::Streaming {
+                    row_events_tx: None,
+                    completion_tx,
+                },
             },
         }));
         session.advance(|| now).unwrap();
@@ -290,8 +296,10 @@ fn lease_return_drains_partially_written_queries_before_reuse() {
                 bytes: Bytes::from_static(bytes),
                 command: driver::RequestCommand::Query {
                     named_statement: None,
-                    row_events_tx: None,
-                    completion_tx,
+                    output: driver::QueryOutput::Streaming {
+                        row_events_tx: None,
+                        completion_tx,
+                    },
                 },
             }));
             completion_rx
@@ -338,7 +346,7 @@ fn lease_return_drains_partially_written_queries_before_reuse() {
         let mut lease_return_rx = lease_return_rx.unwrap();
 
         let return_deadline = now + DEFAULT_CLEANUP_TIMEOUT;
-        let lease_drain_deadline = now + expected_timeout;
+        let drain_deadline = now + expected_timeout;
         let finish_at = if expected_timeout == DEFAULT_CLEANUP_TIMEOUT {
             now + drain_grace + Duration::from_millis(1)
         } else {
@@ -346,7 +354,7 @@ fn lease_return_drains_partially_written_queries_before_reuse() {
         };
         assert!(matches!(
             session.advance(|| finish_at).unwrap(),
-            SessionStep::Wait { cleanup_deadline: Some(time) } if time == lease_drain_deadline
+            SessionStep::Wait { cleanup_deadline: Some(time) } if time == drain_deadline
         ));
         session.wrote(Ok(5)).unwrap();
         receive(&mut session, b"Z\0\0\0\x05I", finish_at);
@@ -411,8 +419,10 @@ fn a_query_completes_with_fragmented_io() {
         bytes: bytes.clone(),
         command: driver::RequestCommand::Query {
             named_statement: None,
-            row_events_tx: None,
-            completion_tx,
+            output: driver::QueryOutput::Streaming {
+                row_events_tx: None,
+                completion_tx,
+            },
         },
     }));
     session.advance(|| now).unwrap();
@@ -448,8 +458,10 @@ fn a_query_with_a_closed_row_receiver_keeps_waiting_for_completion() {
         bytes,
         command: driver::RequestCommand::Query {
             named_statement: None,
-            row_events_tx: Some(row_events_tx),
-            completion_tx,
+            output: driver::QueryOutput::Streaming {
+                row_events_tx: Some(row_events_tx),
+                completion_tx,
+            },
         },
     }));
     session.advance(|| now).unwrap();
@@ -482,8 +494,10 @@ fn dropping_query_completion_lets_the_session_drain_a_blocked_row_stream() {
         bytes,
         command: driver::RequestCommand::Query {
             named_statement: None,
-            row_events_tx: Some(row_events_tx),
-            completion_tx,
+            output: driver::QueryOutput::Streaming {
+                row_events_tx: Some(row_events_tx),
+                completion_tx,
+            },
         },
     }));
     assert!(matches!(
@@ -537,7 +551,7 @@ fn dropping_query_completion_lets_the_session_drain_a_blocked_row_stream() {
 }
 
 #[test]
-fn abandoned_queries_share_one_lease_drain_deadline_from_lease_return() {
+fn abandoned_queries_share_one_drain_deadline_from_lease_return() {
     let mut session = Session::new();
     let now = Instant::now();
     let submit = |session: &mut Session, written| {
@@ -548,8 +562,10 @@ fn abandoned_queries_share_one_lease_drain_deadline_from_lease_return() {
             bytes: Bytes::from_static(b"request"),
             command: driver::RequestCommand::Query {
                 named_statement: None,
-                row_events_tx: None,
-                completion_tx,
+                output: driver::QueryOutput::Streaming {
+                    row_events_tx: None,
+                    completion_tx,
+                },
             },
         }));
         session.advance(|| now).unwrap();
@@ -608,8 +624,10 @@ fn lease_return_preserves_an_earlier_query_abandonment_deadline() {
         bytes,
         command: driver::RequestCommand::Query {
             named_statement: None,
-            row_events_tx: Some(row_events_tx),
-            completion_tx,
+            output: driver::QueryOutput::Streaming {
+                row_events_tx: Some(row_events_tx),
+                completion_tx,
+            },
         },
     }));
     session.advance(|| now).unwrap();

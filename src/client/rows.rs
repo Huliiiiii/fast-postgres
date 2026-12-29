@@ -1,4 +1,4 @@
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::pin::{Pin, pin};
@@ -37,19 +37,98 @@ pub enum QueryError {
     },
 }
 
-enum RowStream {
-    Reading {
+enum RowSource {
+    AwaitingResponse(oneshot::Receiver<driver::QueryResponse>),
+    Streaming {
         row_events_rx: mpsc::BoundedReceiver<driver::RowStreamEvent>,
-        batch: Option<wire::RowFrames>,
+        completion_rx: oneshot::Receiver<driver::CommandResult>,
     },
-    Drained,
-    IncompatibleColumns(wire::DecodeError),
-    Failed,
 }
 
 enum Completion {
-    Pending(oneshot::Receiver<Result<Option<u64>, RequestError>>),
-    Complete(Option<u64>),
+    Pending(oneshot::Receiver<driver::CommandResult>),
+    Ready(driver::CommandResult),
+}
+
+impl Completion {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<driver::CommandResult> {
+        match self {
+            Self::Pending(rx) => Pin::new(rx).poll(cx).map(|result| {
+                result.unwrap_or_else(|error| Err(RequestError::completion_lost(error)))
+            }),
+            Self::Ready(result) => Poll::Ready(std::mem::replace(result, Ok(None))),
+        }
+    }
+}
+
+enum RowStream {
+    Reading(RowSource),
+    Completing {
+        completion: Completion,
+        column_error: Option<wire::DecodeError>,
+    },
+    Drained(Option<u64>),
+    Failed(Completion),
+}
+
+impl RowStream {
+    fn stop_reading(&mut self) -> Option<Completion> {
+        // Release the row receiver so a full queue cannot block command completion.
+        let stream = std::mem::replace(self, Self::Drained(None));
+        match stream {
+            Self::Reading(RowSource::Streaming { completion_rx, .. }) => {
+                Some(Completion::Pending(completion_rx))
+            }
+            Self::Completing { completion, .. } => Some(completion),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    fn complete_reading(&mut self, column_error: Option<wire::DecodeError>) {
+        if let Some(completion) = self.stop_reading() {
+            *self = Self::Completing {
+                completion,
+                column_error,
+            };
+        }
+    }
+
+    fn poll_completion(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), QueryError>> {
+        let Self::Completing {
+            completion,
+            column_error,
+        } = self
+        else {
+            return Poll::Ready(Ok(()));
+        };
+        let result = ready!(completion.poll(cx));
+
+        // After a column error, discard can still return the command's row count.
+        // Request errors are reported only once.
+        Poll::Ready(match (result, column_error.take()) {
+            (Ok(affected), None) => {
+                *self = Self::Drained(affected);
+                Ok(())
+            }
+            (Ok(affected), Some(column_error)) => {
+                *self = Self::Failed(Completion::Ready(Ok(affected)));
+                Err(QueryError::Decode(column_error))
+            }
+            (Err(request_error), column_error) => {
+                *self = Self::Failed(Completion::Ready(Ok(None)));
+                Err(match column_error {
+                    Some(column_error) => QueryError::RequestWithColumnError {
+                        request: request_error,
+                        columns: column_error,
+                    },
+                    None => QueryError::Request(request_error),
+                })
+            }
+        })
+    }
 }
 
 pub trait RowDecoder {
@@ -93,7 +172,7 @@ impl<R: RowTypes> RowDecoder for TypedDecoder<R> {
 pub struct Rows<'a, D> {
     scope: PhantomData<&'a ()>,
     stream: RowStream,
-    completion: Completion,
+    frames: Option<wire::RowFrames>,
     columns: Option<driver::RowColumns>,
     value_ranges: Vec<Option<Range<usize>>>,
     decoder: D,
@@ -103,18 +182,11 @@ pub struct Rows<'a, D> {
 pub type TypedRows<'a, R> = Rows<'a, TypedDecoder<R>>;
 
 impl<'a, D> Rows<'a, D> {
-    pub(super) fn new(
-        row_events_rx: mpsc::BoundedReceiver<driver::RowStreamEvent>,
-        completion_recv: oneshot::Receiver<Result<Option<u64>, RequestError>>,
-        decoder: D,
-    ) -> Self {
+    pub(super) fn new(response_rx: oneshot::Receiver<driver::QueryResponse>, decoder: D) -> Self {
         Self {
             scope: PhantomData,
-            stream: RowStream::Reading {
-                row_events_rx,
-                batch: None,
-            },
-            completion: Completion::Pending(completion_recv),
+            stream: RowStream::Reading(RowSource::AwaitingResponse(response_rx)),
+            frames: None,
             columns: None,
             value_ranges: Vec::new(),
             decoder,
@@ -125,95 +197,116 @@ impl<'a, D> Rows<'a, D> {
     ///
     /// Returns `None` while completion is pending, after failure, or if no count was reported.
     pub fn rows_affected(&self) -> Option<u64> {
-        if matches!(self.stream, RowStream::Drained)
-            && let Completion::Complete(affected) = self.completion
-        {
-            affected
-        } else {
-            None
+        match self.stream {
+            RowStream::Drained(affected) => affected,
+            _ => None,
         }
     }
 
     /// Discards unread results without decoding them and waits for the command result.
     ///
     /// Returns the row count reported by PostgreSQL, if available.
-    pub async fn discard(self) -> Result<Option<u64>, RequestError> {
-        drop(self.stream);
-        let completion_recv = match self.completion {
-            Completion::Pending(completion_recv) => completion_recv,
-            Completion::Complete(affected) => return Ok(affected),
-        };
-
-        completion_recv
-            .await
-            .map_err(RequestError::completion_lost)?
+    pub fn discard(self) -> impl Future<Output = Result<Option<u64>, RequestError>> {
+        async move {
+            let mut completion = match self.stream {
+                RowStream::Reading(RowSource::AwaitingResponse(rx)) => {
+                    match rx.await.map_err(RequestError::completion_lost)? {
+                        driver::QueryResponse::Complete { result, .. } => return result,
+                        driver::QueryResponse::Stream { completion_rx, .. } => {
+                            Completion::Pending(completion_rx)
+                        }
+                    }
+                }
+                RowStream::Reading(RowSource::Streaming {
+                    row_events_rx,
+                    completion_rx,
+                }) => {
+                    drop(row_events_rx);
+                    Completion::Pending(completion_rx)
+                }
+                RowStream::Completing { completion, .. } | RowStream::Failed(completion) => {
+                    completion
+                }
+                RowStream::Drained(affected) => return Ok(affected),
+            };
+            poll_fn(|cx| completion.poll(cx)).await
+        }
     }
 }
 
 impl<D: RowDecoder> Rows<'_, D> {
+    fn validate_columns(columns: &[wire::ColumnMeta]) -> Result<(), wire::DecodeError> {
+        if D::OIDS.is_empty() {
+            return Ok(());
+        }
+        wire::check_compatibility(columns, D::OIDS)
+    }
+
     fn poll_fill_batch(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), QueryError>> {
-        if matches!(self.stream, RowStream::Failed) {
-            return Poll::Ready(Ok(()));
-        }
-        while let RowStream::Reading {
-            row_events_rx,
-            batch,
-        } = &mut self.stream
-        {
-            if batch.is_some() {
-                return Poll::Ready(Ok(()));
-            }
-
-            let Ok(event) = ready!(pin!(row_events_rx.recv()).poll(cx)) else {
-                self.stream = RowStream::Drained;
-                break;
-            };
-            let columns = match event {
-                driver::RowStreamEvent::Columns(columns) => Some(columns),
-                driver::RowStreamEvent::NoData => None,
-                driver::RowStreamEvent::Rows(incoming) => {
-                    *batch = Some(incoming);
-                    return Poll::Ready(Ok(()));
+        // A complete response can include both rows and a command error.
+        // Deliver the rows first.
+        while self.frames.is_none() {
+            match &mut self.stream {
+                RowStream::Reading(RowSource::AwaitingResponse(rx)) => {
+                    let response = ready!(Pin::new(rx).poll(cx)).map_err(|error| {
+                        self.stream = RowStream::Drained(None);
+                        RequestError::completion_lost(error)
+                    })?;
+                    self.handle_initial_response(response);
                 }
-            };
-
-            if !D::OIDS.is_empty()
-                && let Err(error) =
-                    wire::check_compatibility(columns.as_deref().unwrap_or_default(), D::OIDS)
-            {
-                self.stream = RowStream::IncompatibleColumns(error);
-                break;
+                RowStream::Reading(RowSource::Streaming { row_events_rx, .. }) => {
+                    let event = ready!(pin!(row_events_rx.recv()).poll(cx));
+                    self.handle_row_event(event.ok());
+                }
+                _ => return self.stream.poll_completion(cx),
             }
-            self.columns = columns;
         }
+        Poll::Ready(Ok(()))
+    }
 
-        let Completion::Pending(completion_recv) = &mut self.completion else {
-            return Poll::Ready(Ok(()));
+    fn handle_initial_response(&mut self, response: driver::QueryResponse) {
+        self.stream = match response {
+            driver::QueryResponse::Stream {
+                row_events_rx,
+                completion_rx,
+            } => RowStream::Reading(RowSource::Streaming {
+                row_events_rx,
+                completion_rx,
+            }),
+            driver::QueryResponse::Complete { rows, result } => {
+                let column_error = rows
+                    .columns
+                    .as_deref()
+                    .and_then(|columns| Self::validate_columns(columns).err());
+                if column_error.is_none() {
+                    self.columns = rows.columns;
+                    self.frames = rows.batch;
+                }
+                RowStream::Completing {
+                    completion: Completion::Ready(result),
+                    column_error,
+                }
+            }
         };
+    }
 
-        let result = ready!(Pin::new(completion_recv).poll(cx))
-            .unwrap_or_else(|error| Err(RequestError::completion_lost(error)));
-
-        Poll::Ready({
-            let affected = result.as_ref().copied().unwrap_or(None);
-            self.completion = Completion::Complete(affected);
-
-            let stream = std::mem::replace(&mut self.stream, RowStream::Drained);
-            let outcome = match (result, stream) {
-                (Ok(_), RowStream::IncompatibleColumns(columns)) => {
-                    Err(QueryError::Decode(columns))
-                }
-                (Ok(_), _) => Ok(()),
-                (Err(request), RowStream::IncompatibleColumns(columns)) => {
-                    Err(QueryError::RequestWithColumnError { request, columns })
-                }
-                (Err(request), _) => Err(QueryError::Request(request)),
-            };
-            if outcome.is_err() {
-                self.stream = RowStream::Failed;
+    fn handle_row_event(&mut self, event: Option<driver::RowStreamEvent>) {
+        let columns = match event {
+            Some(driver::RowStreamEvent::Rows(frames)) => {
+                self.frames = Some(frames);
+                return;
             }
-            outcome
-        })
+            Some(driver::RowStreamEvent::Columns(columns)) => Some(columns),
+            Some(driver::RowStreamEvent::NoData) => None,
+            None => {
+                self.stream.complete_reading(None);
+                return;
+            }
+        };
+        match Self::validate_columns(columns.as_deref().unwrap_or_default()) {
+            Ok(()) => self.columns = columns,
+            Err(error) => self.stream.complete_reading(Some(error)),
+        }
     }
 
     /// Collects all remaining rows in order.
@@ -225,12 +318,8 @@ impl<D: RowDecoder> Rows<'_, D> {
         let mut rows = Vec::new();
         loop {
             poll_fn(|cx| self.poll_fill_batch(cx)).await?;
-            let RowStream::Reading { batch, .. } = &mut self.stream else {
+            let Some(mut frames) = self.frames.take() else {
                 return Ok(rows);
-            };
-
-            let Some(mut frames) = batch.take() else {
-                unreachable!("poll_fill_batch returned without filling the current batch");
             };
             let columns = self.columns.as_deref();
             while !frames.is_empty() {
@@ -254,13 +343,9 @@ impl<D: RowDecoder> Stream for Rows<'_, D> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         ready!(this.poll_fill_batch(cx))?;
-        let RowStream::Reading { batch, .. } = &mut this.stream else {
+        let Some(frames) = this.frames.as_mut() else {
             return Poll::Ready(None);
         };
-
-        let frames = batch
-            .as_mut()
-            .expect("a readable stream should have a batch");
         let result = decode_next(
             frames,
             this.columns.as_deref(),
@@ -268,9 +353,12 @@ impl<D: RowDecoder> Stream for Rows<'_, D> {
             &mut this.decoder,
         );
         if result.is_err() {
-            this.stream = RowStream::Failed;
+            this.frames = None;
+            if let Some(completion) = this.stream.stop_reading() {
+                this.stream = RowStream::Failed(completion);
+            }
         } else if frames.is_empty() {
-            *batch = None;
+            this.frames = None;
         }
         Poll::Ready(Some(result))
     }

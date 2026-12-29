@@ -93,7 +93,7 @@ impl Flights {
             .back()
             .expect("the staged write must have a flight at the back of the queue");
         let discard = match &flight.kind {
-            InFlight::Query { completion_tx, .. } => cleaning_up || completion_tx.is_canceled(),
+            InFlight::Query { output, .. } => cleaning_up || output.is_canceled(),
             InFlight::Prepare { completion_tx, .. } => cleaning_up || completion_tx.is_canceled(),
             InFlight::Begin { completion_tx, .. } => cleaning_up || completion_tx.is_canceled(),
             InFlight::FinishTransactionScope { .. } | InFlight::Close | InFlight::Reset { .. } => {

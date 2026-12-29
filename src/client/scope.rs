@@ -129,12 +129,12 @@ impl<'a> RequestScope<'a> {
     }
 
     /// Enqueues a request and returns its completion receiver.
-    pub(super) fn enqueue<T, E>(
+    pub(super) fn enqueue<T>(
         self,
         slot: mpsc::Permit<'a, driver::Request>,
-        make_request: impl FnOnce(oneshot::Sender<Result<T, E>>) -> driver::RequestCommand,
+        make_request: impl FnOnce(oneshot::Sender<T>) -> driver::RequestCommand,
         bytes: Bytes,
-    ) -> Result<oneshot::Receiver<Result<T, E>>, Closed> {
+    ) -> Result<oneshot::Receiver<T>, Closed> {
         // The driver can close while the caller encodes the request after reserving a slot.
         if self.handle.is_closed() {
             return Err(Closed);
@@ -162,17 +162,18 @@ impl<'a> RequestScope<'a> {
             let (bytes, named_statement) =
                 query.encode::<P>(&values, query.portal_description())?;
 
-            let (row_events_tx, row_events_rx) = mpsc::bounded(driver::RESULT_QUEUE_CAPACITY);
-            let completion_recv = self.enqueue(
+            let response_rx = self.enqueue(
                 slot,
-                |completion_tx| driver::RequestCommand::Query {
+                |response_tx| driver::RequestCommand::Query {
                     named_statement,
-                    row_events_tx: Some(row_events_tx),
-                    completion_tx,
+                    output: driver::QueryOutput::Initial {
+                        response_tx,
+                        rows: Some(driver::FirstRows::default()),
+                    },
                 },
                 bytes,
             )?;
-            Ok(Rows::new(row_events_rx, completion_recv, decode))
+            Ok(Rows::new(response_rx, decode))
         }
     }
 
@@ -192,8 +193,10 @@ impl<'a> RequestScope<'a> {
                     slot,
                     |completion_tx| driver::RequestCommand::Query {
                         named_statement,
-                        row_events_tx: None,
-                        completion_tx,
+                        output: driver::QueryOutput::Streaming {
+                            row_events_tx: None,
+                            completion_tx,
+                        },
                     },
                     bytes,
                 )

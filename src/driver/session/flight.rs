@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use asyncband::mpsc;
 use futures_channel::oneshot;
 use postgres_protocol::message::backend::{
     BIND_COMPLETE_TAG, CLOSE_COMPLETE_TAG, PARSE_COMPLETE_TAG,
@@ -32,8 +31,7 @@ pub(super) enum InFlight {
     Query {
         /// A handle that keeps the named statement alive until the query finishes.
         named_statement: Option<StatementHandle>,
-        row_events_tx: Option<mpsc::BoundedSender<driver::RowStreamEvent>>,
-        completion_tx: oneshot::Sender<Result<Option<u64>, RequestError>>,
+        output: driver::QueryOutput,
         /// Deadline for draining the response after the caller stops waiting. On timeout, the driver closes the connection.
         drain_deadline: Option<Instant>,
     },
@@ -59,24 +57,6 @@ pub(super) enum InFlight {
 }
 
 impl InFlight {
-    pub(super) fn active_row_sender(&self) -> Option<&mpsc::BoundedSender<driver::RowStreamEvent>> {
-        let Self::Query {
-            row_events_tx: Some(row_events_tx),
-            completion_tx,
-            ..
-        } = self
-        else {
-            return None;
-        };
-
-        // The caller may drop the row stream before the driver receives the query's first response.
-        if completion_tx.is_canceled() || row_events_tx.is_disconnected() {
-            None
-        } else {
-            Some(row_events_tx)
-        }
-    }
-
     pub(super) fn operation(&self) -> &'static str {
         match self {
             Self::Query { .. } => "executing a query",
@@ -153,8 +133,8 @@ impl Flight {
                         let columns = description.prepared_columns().map_err(decode_error)?;
                         response.handle(PrepareMessage::RowDescription(columns))?;
                     }
-                    kind @ InFlight::Query { .. } => {
-                        if kind.active_row_sender().is_some() {
+                    InFlight::Query { output, .. } => {
+                        if output.wants_rows() {
                             let columns = description.collect_columns().map_err(decode_error)?;
                             return Ok(Some(driver::RowStreamEvent::Columns(
                                 driver::RowColumns::Portal(columns),
@@ -198,12 +178,14 @@ impl Flight {
             },
             wire::BackendMessage::Other(BIND_COMPLETE_TAG)
                 if let InFlight::Query {
-                    named_statement, ..
+                    named_statement,
+                    output,
+                    ..
                 } = &self.kind =>
             {
                 if let Some(statement) = named_statement
                     && let Some(columns) = statement.prepared_columns()
-                    && self.kind.active_row_sender().is_some()
+                    && output.wants_rows()
                 {
                     let columns = driver::RowColumns::Prepared(Arc::clone(columns));
                     return Ok(Some(driver::RowStreamEvent::Columns(columns)));
@@ -217,11 +199,9 @@ impl Flight {
     }
 
     pub(super) fn send_error(self, error: RequestError) {
-        // Matching only the sender leaves the statement guard alive through the send.
+        // The statement guard must stay alive through the send.
         match self.kind {
-            InFlight::Query { completion_tx, .. } => {
-                let _ = completion_tx.send(Err(error));
-            }
+            InFlight::Query { output, .. } => output.finish(Err(error)),
             InFlight::Prepare { completion_tx, .. } => {
                 let _ = completion_tx.send(Err(PrepareError::Request(error)));
             }

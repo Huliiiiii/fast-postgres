@@ -13,7 +13,6 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use asyncband::mpsc;
-use futures_channel::oneshot;
 use postgres_protocol::message::backend::{
     DATA_ROW_TAG, NOTICE_RESPONSE_TAG, NOTIFICATION_RESPONSE_TAG, PARAMETER_DESCRIPTION_TAG,
     PARAMETER_STATUS_TAG, READY_FOR_QUERY_TAG,
@@ -35,8 +34,6 @@ pub(super) use self::write::WriteAction;
 
 /// Maximum number of commands that can await a response on one connection.
 const MAX_IN_FLIGHT: usize = 16;
-/// Maximum number of backend messages to process individually before returning to the driver.
-const MAX_BUFFERED_RESPONSES: usize = 32;
 /// Default time limit for session cleanup.
 const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -115,8 +112,7 @@ impl Session {
         let Some(Flight {
             kind:
                 InFlight::Query {
-                    row_events_tx,
-                    completion_tx,
+                    output,
                     drain_deadline,
                     ..
                 },
@@ -126,40 +122,38 @@ impl Session {
         else {
             return;
         };
-        if drain_deadline.is_some() || !completion_tx.is_canceled() {
+        if drain_deadline.is_some() || !output.is_canceled() {
             return;
         }
 
         *drain_deadline = Some(now() + DEFAULT_CLEANUP_TIMEOUT);
-        *row_events_tx = None;
+        output.discard_rows();
         self.backend_receiver.discard_delivery();
     }
 
-    fn query_completion_sender(
-        &mut self,
-    ) -> Option<&mut oneshot::Sender<Result<Option<u64>, RequestError>>> {
+    fn query_output(&mut self) -> Option<&mut driver::QueryOutput> {
         if self.cleanup_deadline.is_some() {
             return None;
         }
 
         match &mut self.flights.front_mut()?.kind {
             InFlight::Query {
-                completion_tx,
+                output,
                 drain_deadline: None,
                 ..
-            } => Some(completion_tx),
+            } => Some(output),
             _ => None,
         }
     }
 
     pub(super) fn has_abandoned_query(&mut self) -> bool {
-        self.query_completion_sender()
-            .is_some_and(|sender| sender.is_canceled())
+        self.query_output()
+            .is_some_and(|output| output.is_canceled())
     }
 
     pub(super) fn poll_query_abandonment(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        self.query_completion_sender()
-            .map_or(Poll::Pending, |sender| sender.poll_canceled(cx))
+        self.query_output()
+            .map_or(Poll::Pending, |output| output.poll_canceled(cx))
     }
 
     pub(super) fn next_write_action(&self) -> WriteAction<'_> {
@@ -224,8 +218,8 @@ impl Session {
     fn discard_query_rows(&mut self) {
         self.backend_receiver.discard_delivery();
         for flight in self.flights.iter_mut() {
-            if let InFlight::Query { row_events_tx, .. } = &mut flight.kind {
-                *row_events_tx = None;
+            if let InFlight::Query { output, .. } = &mut flight.kind {
+                output.discard_rows();
             }
         }
     }
@@ -321,13 +315,11 @@ impl Session {
         match command {
             driver::RequestCommand::Query {
                 named_statement,
-                row_events_tx,
-                completion_tx,
+                output,
             } => {
                 let flight = Flight::new(InFlight::Query {
                     named_statement,
-                    row_events_tx,
-                    completion_tx,
+                    output,
                     drain_deadline: None,
                 });
                 self.flights.stage(flight, bytes);
@@ -452,7 +444,7 @@ impl Session {
         }
 
         match flight.kind {
-            InFlight::Query { completion_tx, .. } => {
+            InFlight::Query { output, .. } => {
                 let result = if let Some(error) = flight.error {
                     Err(error.into())
                 } else if let Some(tag) = flight.tag {
@@ -464,10 +456,10 @@ impl Session {
                         "received ReadyForQuery for a query before CommandComplete, \
                          EmptyQueryResponse, or ErrorResponse",
                     ));
-                    let _ = completion_tx.send(Err(RequestError::outcome_unknown(end.clone())));
+                    output.finish(Err(RequestError::outcome_unknown(end.clone())));
                     return Err(end);
                 };
-                let _ = completion_tx.send(result);
+                output.finish(result);
             }
             InFlight::Prepare {
                 response,
@@ -574,10 +566,9 @@ impl Session {
                 })?;
 
                 if let Some(event) = flight.handle_message(message)?
-                    && let Some(row_events_tx) = flight.kind.active_row_sender()
+                    && let InFlight::Query { output, .. } = &mut flight.kind
                 {
-                    self.backend_receiver
-                        .deliver_row_event(row_events_tx, event);
+                    output.deliver(&mut self.backend_receiver, event);
                 }
             }
         }
@@ -617,38 +608,56 @@ impl Session {
             return Err(SessionEnd::cleanup_timeout());
         }
 
-        for index in 0..MAX_BUFFERED_RESPONSES {
-            if !self.backend_receiver.can_read() {
-                break;
-            }
+        // Limit how many messages or row batches the driver processes before checking for cleanup.
+        const RECEIVE_BUDGET: usize = 32;
+        let mut remaining = RECEIVE_BUDGET;
+        while remaining > 0 && self.backend_receiver.can_read() {
             let Some((tag, length)) = self.backend_receiver.peek_complete_frame()? else {
                 break;
             };
+            remaining -= 1;
 
             if tag == DATA_ROW_TAG {
-                let flight = self.flights.front().ok_or_else(|| {
+                let flight = self.flights.front_mut().ok_or_else(|| {
                     SessionEnd::protocol(ProtocolError::new(
                         "received DataRow with no request in flight",
                     ))
                 })?;
-                if !matches!(flight.kind, InFlight::Query { .. }) {
+                let InFlight::Query { output, .. } = &mut flight.kind else {
                     return Err(flight.kind.unexpected_message("DataRow"));
+                };
+
+                if let Some(batch) = self.backend_receiver.take_rows(length, output.wants_rows()) {
+                    output.deliver(
+                        &mut self.backend_receiver,
+                        driver::RowStreamEvent::Rows(batch),
+                    );
                 }
-
-                self.backend_receiver
-                    .deliver_rows(flight.kind.active_row_sender(), length);
-                return Ok(SessionStep::Recheck);
-            }
-
-            if tag == PARAMETER_DESCRIPTION_TAG {
+                if !output.has_batch() {
+                    return Ok(SessionStep::Recheck);
+                }
+            } else if tag == PARAMETER_DESCRIPTION_TAG {
                 self.handle_parameter_description(length)?;
             } else {
                 self.handle_backend_message(tag, length, &now)?;
+                if tag == READY_FOR_QUERY_TAG || !self.backend_receiver.can_read() {
+                    return Ok(SessionStep::Recheck);
+                }
             }
+        }
 
-            if tag == READY_FOR_QUERY_TAG || index + 1 == MAX_BUFFERED_RESPONSES {
-                return Ok(SessionStep::Recheck);
-            }
+        // Give the blocking consumer its first batch before another socket read can block.
+        if let Some(Flight {
+            kind: InFlight::Query { output, .. },
+            ..
+        }) = self.flights.front_mut()
+            && output.has_batch()
+        {
+            output.start_streaming(&mut self.backend_receiver);
+            return Ok(SessionStep::Recheck);
+        }
+        if remaining == 0 {
+            return Ok(SessionStep::Recheck);
         }
 
         if deadline.is_some_and(|time| time <= now()) {

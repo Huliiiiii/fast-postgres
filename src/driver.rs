@@ -50,6 +50,85 @@ pub(crate) enum RowStreamEvent {
     Rows(wire::RowFrames),
 }
 
+pub(crate) type CommandResult = Result<Option<u64>, RequestError>;
+
+#[derive(Default)]
+pub(crate) struct FirstRows {
+    pub(crate) columns: Option<RowColumns>,
+    pub(crate) batch: Option<wire::RowFrames>,
+}
+
+pub(crate) enum QueryResponse {
+    Complete {
+        rows: FirstRows,
+        result: CommandResult,
+    },
+    Stream {
+        row_events_rx: mpsc::BoundedReceiver<RowStreamEvent>,
+        completion_rx: oneshot::Receiver<CommandResult>,
+    },
+}
+
+pub(crate) enum QueryOutput {
+    Initial {
+        response_tx: oneshot::Sender<QueryResponse>,
+        rows: Option<FirstRows>,
+    },
+    Streaming {
+        row_events_tx: Option<mpsc::BoundedSender<RowStreamEvent>>,
+        completion_tx: oneshot::Sender<CommandResult>,
+    },
+}
+
+impl QueryOutput {
+    fn is_canceled(&self) -> bool {
+        match self {
+            Self::Initial { response_tx, .. } => response_tx.is_canceled(),
+            Self::Streaming { completion_tx, .. } => completion_tx.is_canceled(),
+        }
+    }
+
+    fn poll_canceled(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match self {
+            Self::Initial { response_tx, .. } => response_tx.poll_canceled(cx),
+            Self::Streaming { completion_tx, .. } => completion_tx.poll_canceled(cx),
+        }
+    }
+
+    fn discard_rows(&mut self) {
+        match self {
+            Self::Initial { rows, .. } => *rows = None,
+            Self::Streaming { row_events_tx, .. } => *row_events_tx = None,
+        }
+    }
+
+    fn wants_rows(&self) -> bool {
+        match self {
+            Self::Initial { rows, response_tx } => rows.is_some() && !response_tx.is_canceled(),
+            Self::Streaming {
+                row_events_tx,
+                completion_tx,
+            } => row_events_tx
+                .as_ref()
+                .is_some_and(|tx| !completion_tx.is_canceled() && !tx.is_disconnected()),
+        }
+    }
+
+    fn finish(self, result: CommandResult) {
+        match self {
+            Self::Initial { response_tx, rows } => {
+                let _ = response_tx.send(QueryResponse::Complete {
+                    rows: rows.unwrap_or_default(),
+                    result,
+                });
+            }
+            Self::Streaming { completion_tx, .. } => {
+                let _ = completion_tx.send(result);
+            }
+        }
+    }
+}
+
 pub(crate) enum TransactionFinishRequest {
     Commit(oneshot::Sender<Result<(), TransactionError>>),
     Rollback(oneshot::Sender<Result<(), RequestError>>),
@@ -80,8 +159,7 @@ pub(crate) enum RequestCommand {
         /// The handle of a prepared statement to keep the statement alive.
         /// Direct SQL queries use `None`.
         named_statement: Option<StatementHandle>,
-        row_events_tx: Option<mpsc::BoundedSender<RowStreamEvent>>,
-        completion_tx: oneshot::Sender<Result<Option<u64>, RequestError>>,
+        output: QueryOutput,
     },
     Prepare {
         statement: NamedStatement,
@@ -98,7 +176,7 @@ pub(crate) enum RequestCommand {
 impl RequestCommand {
     fn is_disconnected(&self) -> bool {
         match self {
-            Self::Query { completion_tx, .. } => completion_tx.is_canceled(),
+            Self::Query { output, .. } => output.is_canceled(),
             Self::Prepare { completion_tx, .. } => completion_tx.is_canceled(),
             Self::Begin { completion_tx, .. } => completion_tx.is_canceled(),
             Self::Finish(action) => action.is_disconnected(),
@@ -108,9 +186,7 @@ impl RequestCommand {
     fn reject(self, failure: DispatchFailure) {
         let error = failure.into();
         match self {
-            Self::Query { completion_tx, .. } => {
-                let _ = completion_tx.send(Err(error));
-            }
+            Self::Query { output, .. } => output.finish(Err(error)),
             Self::Prepare { completion_tx, .. } => {
                 let _ = completion_tx.send(Err(PrepareError::Request(error)));
             }
@@ -885,8 +961,10 @@ mod tests {
                         bytes: Bytes::from_static(bytes),
                         command: RequestCommand::Query {
                             named_statement: None,
-                            row_events_tx: None,
-                            completion_tx,
+                            output: QueryOutput::Streaming {
+                                row_events_tx: None,
+                                completion_tx,
+                            },
                         },
                     })
                     .is_ok()
