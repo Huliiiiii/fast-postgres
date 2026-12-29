@@ -57,7 +57,7 @@ impl Flights {
         self.staged.is_some()
     }
 
-    pub(super) fn has_written_flight(&self) -> bool {
+    pub(super) fn has_fully_written_request(&self) -> bool {
         self.queue.len() > usize::from(self.staged.is_some())
     }
 
@@ -120,7 +120,7 @@ impl Flights {
                     .queue
                     .back_mut()
                     .expect("the staged write must have a flight at the back of the queue");
-                flight.sent = true;
+                flight.maybe_sent = true;
                 result
             }
         };
@@ -142,7 +142,7 @@ impl Flights {
             .back()
             .expect("the staged write must have a flight at the back of the queue");
         assert!(
-            !flight.sent,
+            !flight.maybe_sent,
             "a staged request can be discarded only before writing starts"
         );
         self.staged = None;
@@ -150,7 +150,7 @@ impl Flights {
     }
 
     pub(super) fn pop_ready(&mut self) -> Result<Flight, SessionEnd> {
-        if self.has_written_flight() {
+        if self.has_fully_written_request() {
             return Ok(self
                 .queue
                 .pop_front()

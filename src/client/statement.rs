@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use asyncband::mpsc;
 
-use crate::driver::{ConnectionState, ControlMessage, DriverHandle};
+use crate::driver;
 use crate::error::{RequestError, SubmitError};
 use crate::params::ParameterTypes;
-use crate::wire::ColumnMeta;
+use crate::wire;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PrepareError {
@@ -31,14 +31,14 @@ pub enum PrepareError {
 /// The client assigns the name before sending `Parse`.
 /// When PostgreSQL replies with `ParseComplete`, the driver moves this value into a [`ParsedStatement`].
 pub(crate) struct NamedStatement {
-    control_tx: mpsc::UnboundedSender<ControlMessage>,
-    connection_identity: Arc<ConnectionState>,
+    control_tx: mpsc::UnboundedSender<driver::ControlMessage>,
+    connection_identity: Arc<driver::ConnectionState>,
     lease_generation: u64,
     name: String,
 }
 
 impl NamedStatement {
-    pub(super) fn new(handle: &DriverHandle, lease_generation: u64) -> Self {
+    pub(super) fn new(handle: &driver::DriverHandle, lease_generation: u64) -> Self {
         const PREFIX: &str = "fast_postgres_";
         let mut digits = itoa::Buffer::new();
         let id = digits.format(handle.next_id());
@@ -62,7 +62,7 @@ impl NamedStatement {
 /// A named statement that PostgreSQL has acknowledged with `ParseComplete`.
 pub(crate) struct ParsedStatement {
     named: NamedStatement,
-    pub(crate) prepared_columns: Option<Arc<[ColumnMeta]>>,
+    pub(crate) prepared_columns: Option<Arc<[wire::ColumnMeta]>>,
 }
 
 impl ParsedStatement {
@@ -77,10 +77,12 @@ impl ParsedStatement {
 impl Drop for ParsedStatement {
     fn drop(&mut self) {
         let named = &mut self.named;
-        let _ = named.control_tx.send(ControlMessage::CloseStatement {
-            lease_generation: named.lease_generation,
-            name: std::mem::take(&mut named.name),
-        });
+        let _ = named
+            .control_tx
+            .send(driver::ControlMessage::CloseStatement {
+                lease_generation: named.lease_generation,
+                name: std::mem::take(&mut named.name),
+            });
     }
 }
 
@@ -96,11 +98,11 @@ impl StatementHandle {
         self.0.named.name()
     }
 
-    pub(crate) fn prepared_columns(&self) -> Option<&Arc<[ColumnMeta]>> {
+    pub(crate) fn prepared_columns(&self) -> Option<&Arc<[wire::ColumnMeta]>> {
         self.0.prepared_columns.as_ref()
     }
 
-    pub(super) fn belongs_to(&self, handle: &DriverHandle, lease_generation: u64) -> bool {
+    pub(super) fn belongs_to(&self, handle: &driver::DriverHandle, lease_generation: u64) -> bool {
         let named = &self.0.named;
         named.lease_generation == lease_generation
             && Arc::ptr_eq(&named.connection_identity, &handle.connection_state)

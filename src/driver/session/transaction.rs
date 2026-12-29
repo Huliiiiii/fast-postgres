@@ -3,9 +3,9 @@ use std::time::Instant;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::client::TransactionError;
-use crate::driver::TransactionFinishRequest;
+use crate::driver;
 use crate::error::{DispatchFailure, ProtocolError, SessionEnd};
-use crate::wire::{CommandTag, HEADER_LEN, TransactionStatus};
+use crate::wire;
 
 use super::Session;
 use super::flight::{FinishCommand, Flight, InFlight, TransactionFinishAction};
@@ -33,7 +33,7 @@ impl SavepointCommand {
         let mut digits = itoa::Buffer::new();
         let id = digits.format(id).as_bytes();
         let sql_len = prefix.len() + id.len() + suffix.map_or(0, |s| s.len() + id.len());
-        let frame_len = HEADER_LEN + sql_len + 1;
+        let frame_len = wire::HEADER_LEN + sql_len + 1;
         let len = i32::try_from(frame_len - 1)
             .expect("the savepoint command and its length field fit in i32");
 
@@ -63,22 +63,22 @@ struct TransactionScope {
 pub(super) struct TransactionState {
     /// Stack of open transaction scopes.
     scopes: Vec<TransactionScope>,
-    status: TransactionStatus,
+    status: wire::TransactionStatus,
 }
 
 impl TransactionState {
     pub(super) fn new() -> Self {
         Self {
             scopes: Vec::new(),
-            status: TransactionStatus::Idle,
+            status: wire::TransactionStatus::Idle,
         }
     }
 
-    pub(super) fn status(&self) -> TransactionStatus {
+    pub(super) fn status(&self) -> wire::TransactionStatus {
         self.status
     }
 
-    pub(super) fn set_status(&mut self, status: TransactionStatus) {
+    pub(super) fn set_status(&mut self, status: wire::TransactionStatus) {
         self.status = status;
     }
 
@@ -97,7 +97,7 @@ impl TransactionState {
 
     pub(super) fn begin_message(&self, id: u64) -> Result<Bytes, DispatchFailure> {
         if self.scopes.is_empty() {
-            if self.status != TransactionStatus::Idle {
+            if self.status != wire::TransactionStatus::Idle {
                 return Err(DispatchFailure::UnmanagedTransactionOpen);
             }
             Ok(Bytes::from_static(BEGIN_MESSAGE))
@@ -107,7 +107,7 @@ impl TransactionState {
     }
 
     pub(super) fn requires_rollback(&self, index: usize) -> bool {
-        index != 0 && self.status == TransactionStatus::Failed
+        index != 0 && self.status == wire::TransactionStatus::Failed
     }
 
     pub(super) fn finish_message(&self, index: usize, command: FinishCommand) -> Bytes {
@@ -167,9 +167,12 @@ impl Session {
         }
     }
 
-    fn validate_failed_begin_status(&self, status: TransactionStatus) -> Result<(), ProtocolError> {
+    fn validate_failed_begin_status(
+        &self,
+        status: wire::TransactionStatus,
+    ) -> Result<(), ProtocolError> {
         if self.transaction.is_empty() {
-            if status == TransactionStatus::Idle {
+            if status == wire::TransactionStatus::Idle {
                 Ok(())
             } else {
                 let status = status.description();
@@ -180,7 +183,7 @@ impl Session {
             }
         } else if matches!(
             status,
-            TransactionStatus::InTransaction | TransactionStatus::Failed
+            wire::TransactionStatus::InTransaction | wire::TransactionStatus::Failed
         ) {
             Ok(())
         } else {
@@ -195,18 +198,19 @@ impl Session {
     fn validate_begin_completion(
         &self,
         flight: &Flight,
-        status: TransactionStatus,
+        status: wire::TransactionStatus,
     ) -> Result<(), ProtocolError> {
         if flight.error.is_some() {
             return self.validate_failed_begin_status(status);
         }
 
         let expected_tag = if self.transaction.is_empty() {
-            CommandTag::Begin
+            wire::CommandTag::Begin
         } else {
-            CommandTag::Savepoint
+            wire::CommandTag::Savepoint
         };
-        if status == TransactionStatus::InTransaction && flight.tag.as_ref() == Some(&expected_tag)
+        if status == wire::TransactionStatus::InTransaction
+            && flight.tag.as_ref() == Some(&expected_tag)
         {
             Ok(())
         } else {
@@ -215,7 +219,7 @@ impl Session {
             let actual = flight
                 .tag
                 .as_ref()
-                .map_or("missing", CommandTag::diagnostic_label);
+                .map_or("missing", wire::CommandTag::diagnostic_label);
             Err(ProtocolError::new(format!(
                 "{command} requires a matching CommandComplete and a ReadyForQuery in \
                  an active transaction. CommandComplete was {actual} and ReadyForQuery \
@@ -228,7 +232,7 @@ impl Session {
     #[optimize(size)]
     fn unexpected_finish_response(
         flight: &Flight,
-        status: TransactionStatus,
+        status: wire::TransactionStatus,
         command: &str,
         expected: &str,
     ) -> ProtocolError {
@@ -238,7 +242,7 @@ impl Session {
             flight
                 .tag
                 .as_ref()
-                .map_or("missing", CommandTag::diagnostic_label)
+                .map_or("missing", wire::CommandTag::diagnostic_label)
         };
         let status = status.description();
         ProtocolError::new(format!(
@@ -249,7 +253,7 @@ impl Session {
 
     fn validate_finish_completion(
         flight: &Flight,
-        status: TransactionStatus,
+        status: wire::TransactionStatus,
         command: FinishCommand,
     ) -> Result<(), ProtocolError> {
         if flight.error.is_some() {
@@ -258,8 +262,11 @@ impl Session {
 
         match command {
             FinishCommand::Commit => {
-                if status == TransactionStatus::Idle
-                    && matches!(flight.tag, Some(CommandTag::Commit | CommandTag::Rollback))
+                if status == wire::TransactionStatus::Idle
+                    && matches!(
+                        flight.tag,
+                        Some(wire::CommandTag::Commit | wire::CommandTag::Rollback)
+                    )
                 {
                     Ok(())
                 } else {
@@ -272,7 +279,9 @@ impl Session {
                 }
             }
             FinishCommand::Rollback => {
-                if status == TransactionStatus::Idle && flight.tag == Some(CommandTag::Rollback) {
+                if status == wire::TransactionStatus::Idle
+                    && flight.tag == Some(wire::CommandTag::Rollback)
+                {
                     Ok(())
                 } else {
                     Err(Self::unexpected_finish_response(
@@ -284,8 +293,8 @@ impl Session {
                 }
             }
             FinishCommand::ReleaseSavepoint => {
-                if status == TransactionStatus::InTransaction
-                    && flight.tag == Some(CommandTag::Release)
+                if status == wire::TransactionStatus::InTransaction
+                    && flight.tag == Some(wire::CommandTag::Release)
                 {
                     Ok(())
                 } else {
@@ -298,7 +307,9 @@ impl Session {
                 }
             }
             FinishCommand::RollbackAndReleaseSavepoint => {
-                if status == TransactionStatus::InTransaction && flight.rolled_back_and_released {
+                if status == wire::TransactionStatus::InTransaction
+                    && flight.rolled_back_and_released
+                {
                     Ok(())
                 } else {
                     Err(Self::unexpected_finish_response(
@@ -315,7 +326,7 @@ impl Session {
     fn validate_transaction_completion(
         &self,
         flight: &Flight,
-        status: TransactionStatus,
+        status: wire::TransactionStatus,
     ) -> Result<(), ProtocolError> {
         match &flight.kind {
             InFlight::Begin { .. } => self.validate_begin_completion(flight, status),
@@ -329,7 +340,7 @@ impl Session {
     pub(super) fn complete_transaction(
         &mut self,
         flight: Flight,
-        status: TransactionStatus,
+        status: wire::TransactionStatus,
         now: impl FnOnce() -> Instant,
     ) -> Result<(), SessionEnd> {
         if let Err(protocol_error) = self.validate_transaction_completion(&flight, status) {
@@ -364,7 +375,7 @@ impl Session {
                         self.transaction.abandon_scope_at(scope_index);
                         self.start_cleanup_deadline(now);
                     } else if matches!(command, FinishCommand::Commit)
-                        && status == TransactionStatus::Idle
+                        && status == wire::TransactionStatus::Idle
                     {
                         self.transaction.clear();
                         self.clear_cleanup_deadline_if_done();
@@ -383,11 +394,11 @@ impl Session {
                 self.transaction.complete_finish_at(scope_index);
                 self.clear_cleanup_deadline_if_done();
                 match action {
-                    TransactionFinishAction::Requested(TransactionFinishRequest::Commit(
-                        completion_tx,
-                    )) => {
+                    TransactionFinishAction::Requested(
+                        driver::TransactionFinishRequest::Commit(completion_tx),
+                    ) => {
                         let result = if matches!(command, FinishCommand::Commit)
-                            && flight.tag == Some(CommandTag::Rollback)
+                            && flight.tag == Some(wire::CommandTag::Rollback)
                         {
                             Err(TransactionError::RolledBack)
                         } else {
@@ -395,9 +406,9 @@ impl Session {
                         };
                         let _ = completion_tx.send(result);
                     }
-                    TransactionFinishAction::Requested(TransactionFinishRequest::Rollback(
-                        completion_tx,
-                    )) => {
+                    TransactionFinishAction::Requested(
+                        driver::TransactionFinishRequest::Rollback(completion_tx),
+                    ) => {
                         let _ = completion_tx.send(Ok(()));
                     }
                     TransactionFinishAction::CleanupRollback => {}

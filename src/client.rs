@@ -13,7 +13,7 @@ pub use transaction::{Transaction, TransactionError};
 
 use std::future::Future;
 
-use crate::driver::{ControlMessage, DriverHandle};
+use crate::driver;
 use crate::error::{ExecuteError, RequestError};
 use crate::params::ParameterTypes;
 
@@ -21,12 +21,12 @@ use self::scope::{QueryStatement, RequestScope};
 
 /// A handle for running commands on a single PostgreSQL connection.
 pub struct Client {
-    handle: DriverHandle,
+    handle: driver::DriverHandle,
     lease_generation: u64,
 }
 
 impl Client {
-    pub(crate) fn new(handle: DriverHandle, lease_generation: u64) -> Self {
+    pub(crate) fn new(handle: driver::DriverHandle, lease_generation: u64) -> Self {
         Self {
             handle,
             lease_generation,
@@ -43,7 +43,7 @@ impl Client {
     /// If the reset fails, the pool frees the slot for another connection.
     pub(crate) fn reset(mut self, callback: impl FnOnce(Self) + Send + 'static) {
         let control_tx = self.handle.control_tx.clone();
-        let _ = control_tx.send(ControlMessage::ReturnLease {
+        let _ = control_tx.send(driver::ControlMessage::ReturnLease {
             lease_generation: self.lease_generation,
             on_return: Box::new(move |lease_generation| {
                 self.lease_generation = lease_generation;

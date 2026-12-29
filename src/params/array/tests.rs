@@ -2,6 +2,7 @@ use postgres_types::ToSql;
 
 use super::*;
 use crate::params::{Array, ParameterType};
+use crate::wire;
 
 #[track_caller]
 fn check_array<'a, T: ArrayType>(values: &'a [T::Input<'a>])
@@ -89,7 +90,7 @@ fn text_arrays_reject_unexpected_nulls_and_malformed_payloads() {
     bytes.put_u8(0);
     for raw in [&bytes[..len - 1], &bytes[..]] {
         let error = Array::<Nullable<Text>>::decode(1, Some(raw)).unwrap_err();
-        assert_eq!(error.kind(), crate::DecodeErrorKind::ValueDecode);
+        assert_eq!(error.kind(), wire::DecodeErrorKind::ValueDecode);
     }
 }
 
@@ -106,7 +107,7 @@ fn numeric_arrays_reject_invalid_element_lengths() {
         Array::<Int4>::decode(1, Some(&bytes)).unwrap_err(),
         Array::<Nullable<Int4>>::decode(1, Some(&bytes)).unwrap_err(),
     ] {
-        assert_eq!(error.kind(), crate::DecodeErrorKind::ValueDecode);
+        assert_eq!(error.kind(), wire::DecodeErrorKind::ValueDecode);
     }
 
     // The all-NULL check must reject a length of zero.
@@ -120,5 +121,5 @@ fn numeric_arrays_reject_invalid_element_lengths() {
         .unwrap()
         .fill(0);
     let error = Array::<Nullable<Int4>>::decode(1, Some(&bytes)).unwrap_err();
-    assert_eq!(error.kind(), crate::DecodeErrorKind::ValueDecode);
+    assert_eq!(error.kind(), wire::DecodeErrorKind::ValueDecode);
 }

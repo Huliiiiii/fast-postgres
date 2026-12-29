@@ -7,7 +7,7 @@ use super::*;
 use crate::error::DatabaseError;
 use crate::params::Int4;
 
-fn int4_batch(values: &[i32]) -> RowStreamEvent {
+fn int4_batch(values: &[i32]) -> driver::RowStreamEvent {
     let mut frames = BytesMut::new();
     for &value in values {
         frames.put_u8(b'D');
@@ -16,13 +16,15 @@ fn int4_batch(values: &[i32]) -> RowStreamEvent {
         frames.put_i32(4);
         frames.put_i32(value);
     }
-    RowStreamEvent::Rows(RowFrames::shared(frames.freeze()))
+    driver::RowStreamEvent::Rows(wire::RowFrames::shared(frames.freeze()))
 }
 
-fn row_events(batches: &[&[i32]]) -> mpsc::BoundedReceiver<RowStreamEvent> {
+fn row_events(batches: &[&[i32]]) -> mpsc::BoundedReceiver<driver::RowStreamEvent> {
     let (tx, rx) = mpsc::bounded(1 + batches.len());
-    let columns = RowColumns::Portal(Box::new([ColumnMeta::binary("value", &Type::INT4)]));
-    tx.try_send(RowStreamEvent::Columns(columns)).unwrap();
+    let columns =
+        driver::RowColumns::Portal(Box::new([wire::ColumnMeta::binary("value", &Type::INT4)]));
+    tx.try_send(driver::RowStreamEvent::Columns(columns))
+        .unwrap();
     for batch in batches {
         tx.try_send(int4_batch(batch)).unwrap();
     }
@@ -46,7 +48,7 @@ fn collect_all_resumes_from_the_current_batch() {
 fn collect_all_waits_for_the_query_result() {
     block_on(async {
         let (tx, rx) = oneshot::channel();
-        let rows = Rows::new(row_events(&[&[12, 6]]), rx, |row: Row<'_>| {
+        let rows = Rows::new(row_events(&[&[12, 6]]), rx, |row: wire::Row<'_>| {
             row.try_get::<i32>(0)
         });
         let mut collect = pin!(rows.collect_all());

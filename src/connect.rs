@@ -21,9 +21,9 @@ use postgres_protocol::message::backend::PARAMETER_STATUS_TAG;
 
 use crate::blocking;
 use crate::client::Client;
-use crate::driver::{self, Driver, retry_interrupted};
+use crate::driver;
 use crate::error::{DatabaseError, ProtocolError};
-use crate::wire::{BackendDecodeError, HEADER_LEN, parse_frame_header, validate_parameter_status};
+use crate::wire;
 
 #[cfg(any(feature = "smol", feature = "tokio"))]
 pub use self::runtime::{Config, Endpoint, Tls};
@@ -74,11 +74,11 @@ impl From<ProtocolError> for ConnectError {
     }
 }
 
-impl From<BackendDecodeError> for ConnectError {
-    fn from(error: BackendDecodeError) -> Self {
+impl From<wire::BackendDecodeError> for ConnectError {
+    fn from(error: wire::BackendDecodeError) -> Self {
         match error {
-            BackendDecodeError::Protocol(source) => source.into(),
-            BackendDecodeError::UnsupportedClientEncoding { reported } => Self::new(format!(
+            wire::BackendDecodeError::Protocol(source) => source.into(),
+            wire::BackendDecodeError::UnsupportedClientEncoding { reported } => Self::new(format!(
                 "PostgreSQL reported client_encoding {reported:?}; UTF8 is required"
             )),
         }
@@ -112,10 +112,10 @@ fn write_connection_message(
     .map(|(context, result)| result.map_err(|source| ConnectError::with_source(context, source)))
 }
 
-fn parse_startup_header(header: &[u8; HEADER_LEN]) -> Result<(u8, usize), ConnectError> {
-    let (tag, frame_len) = parse_frame_header(header)?
+fn parse_startup_header(header: &[u8; wire::HEADER_LEN]) -> Result<(u8, usize), ConnectError> {
+    let (tag, frame_len) = wire::parse_frame_header(header)?
         .expect("read_exact should have filled the startup response header");
-    Ok((tag, frame_len - HEADER_LEN))
+    Ok((tag, frame_len - wire::HEADER_LEN))
 }
 
 /// Extends a startup body whose existing bytes have been read in full and returns the next slice to fill.
@@ -142,7 +142,7 @@ const FLUSH_STARTUP: &str = "failed to flush a PostgreSQL startup message";
 fn read_startup_frame(
     stream: &mut impl Transport,
 ) -> impl Future<Output = Result<(u8, Vec<u8>), ConnectError>> {
-    let mut header = [0; HEADER_LEN];
+    let mut header = [0; wire::HEADER_LEN];
     async move {
         stream
             .read_exact(&mut header)
@@ -166,7 +166,7 @@ fn receive_startup_frame<'a>(
     body: &[u8],
 ) -> Result<StartupAction<'a>, ConnectError> {
     if tag == PARAMETER_STATUS_TAG {
-        validate_parameter_status(body)?;
+        wire::validate_parameter_status(body)?;
         return Ok(StartupAction::Read(startup));
     }
     startup.receive(StartupServerMessage::parse(tag, body)?)
@@ -176,7 +176,7 @@ fn start_on<'a, F>(
     mut stream: impl Transport + 'static,
     timer: impl Fn(Instant) -> F + Send + 'static,
     startup: impl FnOnce() -> Result<StartupAction<'a>, ConnectError>,
-) -> impl Future<Output = Result<(Client, Driver), ConnectError>>
+) -> impl Future<Output = Result<(Client, driver::Driver), ConnectError>>
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -210,14 +210,14 @@ fn start_blocking_on<S: Read + Write>(
                 stream
                     .write_all(&bytes)
                     .map_err(|source| ConnectError::with_source(WRITE_STARTUP, source))?;
-                retry_interrupted(|| stream.flush())
+                driver::retry_interrupted(|| stream.flush())
                     .map_err(|source| ConnectError::with_source(FLUSH_STARTUP, source))?;
                 startup
             }
             StartupAction::Read(startup) => startup,
             StartupAction::Ready => return Ok(blocking::Client::attach(stream)),
         };
-        let mut header = [0; HEADER_LEN];
+        let mut header = [0; wire::HEADER_LEN];
         stream
             .read_exact(&mut header)
             .map_err(|source| ConnectError::with_source(READ_STARTUP_HEADER, source))?;
@@ -302,7 +302,7 @@ impl StartupConfig {
         &self,
         transport: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         timer: impl Fn(Instant) -> F + Send + 'static,
-    ) -> impl Future<Output = Result<(Client, Driver), ConnectError>>
+    ) -> impl Future<Output = Result<(Client, driver::Driver), ConnectError>>
     where
         F: Future<Output = ()> + Send + 'static,
     {

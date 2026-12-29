@@ -1,9 +1,9 @@
 use bytes::Bytes;
 use std::time::{Duration, Instant};
 
-use crate::driver::LeaseReturnCallback;
+use crate::driver;
 use crate::error::SessionEnd;
-use crate::wire::TransactionStatus;
+use crate::wire;
 
 use super::Session;
 use super::flight::{Flight, InFlight};
@@ -16,7 +16,7 @@ enum LeasePhase {
     Leased,
     /// The lease has been returned.
     /// The driver reads the remaining replies for commands in flight, then rolls back any open transaction it manages.
-    Returning(LeaseReturnCallback),
+    Returning(driver::LeaseReturnCallback),
     /// The driver has scheduled `DISCARD ALL`. The reset request holds the pool's callback.
     Resetting,
     Closed,
@@ -50,7 +50,7 @@ impl LeaseState {
         matches!(self.phase, LeasePhase::Returning(_))
     }
 
-    fn begin_reset(&mut self) -> Option<LeaseReturnCallback> {
+    fn begin_reset(&mut self) -> Option<driver::LeaseReturnCallback> {
         match std::mem::replace(&mut self.phase, LeasePhase::Resetting) {
             LeasePhase::Returning(on_return) => Some(on_return),
             phase => {
@@ -90,7 +90,7 @@ impl Session {
     pub(super) fn return_lease(
         &mut self,
         generation: u64,
-        on_return: LeaseReturnCallback,
+        on_return: driver::LeaseReturnCallback,
         now: impl FnOnce() -> Instant,
     ) {
         if generation != self.lease.generation || !self.lease.is_leased() {
@@ -98,25 +98,27 @@ impl Session {
         }
 
         let now = now();
-        let drain_deadline = now + RETURN_QUERY_DRAIN_TIMEOUT;
+        let lease_drain_deadline = now + RETURN_QUERY_DRAIN_TIMEOUT;
         self.lease.phase = LeasePhase::Returning(on_return);
         self.backend_receiver.discard_delivery();
         for flight in self.flights.iter_mut() {
             let InFlight::Query {
                 row_events_tx,
                 completion_tx,
-                abandon_deadline,
+                drain_deadline,
                 ..
             } = &mut flight.kind
             else {
                 continue;
             };
 
-            let abandoned = completion_tx.is_canceled() || abandon_deadline.is_some();
+            let abandoned = completion_tx.is_canceled() || drain_deadline.is_some();
             // Once a query starts writing, the driver must finish it and drain the response.
-            if flight.sent && abandoned {
-                *abandon_deadline =
-                    Some(abandon_deadline.map_or(drain_deadline, |time| time.min(drain_deadline)));
+            if flight.maybe_sent && abandoned {
+                *drain_deadline = Some(
+                    drain_deadline
+                        .map_or(lease_drain_deadline, |time| time.min(lease_drain_deadline)),
+                );
             }
             *row_events_tx = None;
         }
@@ -124,7 +126,7 @@ impl Session {
     }
 
     pub(super) fn schedule_reset(&mut self) -> Result<(), SessionEnd> {
-        if self.transaction.status() != TransactionStatus::Idle {
+        if self.transaction.status() != wire::TransactionStatus::Idle {
             // PostgreSQL only allows DISCARD ALL outside a transaction.
             return Err(SessionEnd::closed());
         }

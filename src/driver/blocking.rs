@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crate::error::SessionEnd;
 
-use super::{DriverHandle, READ_CHUNK_SIZE, SessionDriver, SessionStep, WriteAction};
+use crate::driver;
 
 pub(crate) fn retry_interrupted<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
@@ -18,7 +18,7 @@ pub(crate) fn retry_interrupted<T>(mut action: impl FnMut() -> io::Result<T>) ->
 }
 
 fn advance(
-    driver: &mut SessionDriver,
+    driver: &mut driver::SessionDriver,
     io: &mut (impl Read + Write),
     chunk: &mut [u8],
 ) -> Result<(), SessionEnd> {
@@ -28,31 +28,33 @@ fn advance(
     // PostgreSQL can wait for us to read a reply before reading the next command.
     // Keep one command in flight, even for statement cleanup, to avoid blocking both sides on writes.
     match driver.session.advance_with_flight_limit(Instant::now, 1)? {
-        SessionStep::Recheck => return Ok(()),
-        SessionStep::Finished => unreachable!("the blocking client holds the request sender"),
-        SessionStep::Wait { .. } => {}
+        driver::SessionStep::Recheck => return Ok(()),
+        driver::SessionStep::Finished => {
+            unreachable!("the blocking client holds the request sender")
+        }
+        driver::SessionStep::Wait { .. } => {}
     }
 
     let action = driver.session.next_write_action();
     match action {
-        WriteAction::Write(bytes) => {
+        driver::WriteAction::Write(bytes) => {
             let result = retry_interrupted(|| io.write(bytes));
             driver.session.wrote(result)
         }
-        WriteAction::Flush => driver.session.flushed(retry_interrupted(|| io.flush())),
-        WriteAction::Discard => {
+        driver::WriteAction::Flush => driver.session.flushed(retry_interrupted(|| io.flush())),
+        driver::WriteAction::Discard => {
             driver.session.discard_write();
             Ok(())
         }
-        WriteAction::Idle if !driver.session.backend_receiver().can_read() => {
+        driver::WriteAction::Idle if !driver.session.backend_receiver().can_read() => {
             driver.session.retry_row_delivery();
             Ok(())
         }
-        WriteAction::Idle if driver.session.is_awaiting_response() => {
+        driver::WriteAction::Idle if driver.session.is_awaiting_response() => {
             let result = retry_interrupted(|| io.read(chunk));
             driver.on_read(result, chunk)
         }
-        WriteAction::Idle => {
+        driver::WriteAction::Idle => {
             let request = driver
                 .request_rx
                 .try_recv()
@@ -65,16 +67,16 @@ fn advance(
 
 /// A driver that advances the PostgreSQL session over blocking I/O.
 pub(crate) struct BlockingDriver<S> {
-    connection: Option<(SessionDriver, S)>,
-    chunk: Box<[u8; READ_CHUNK_SIZE]>,
+    connection: Option<(driver::SessionDriver, S)>,
+    chunk: Box<[u8; driver::READ_CHUNK_SIZE]>,
 }
 
 impl<S: Read + Write> BlockingDriver<S> {
-    pub(crate) fn attach(io: S) -> (DriverHandle, u64, Self) {
-        let (handle, lease_generation, driver) = SessionDriver::new();
+    pub(crate) fn attach(io: S) -> (driver::DriverHandle, u64, Self) {
+        let (handle, lease_generation, driver) = driver::SessionDriver::new();
         let blocking_driver = Self {
             connection: Some((driver, io)),
-            chunk: Box::new([0; READ_CHUNK_SIZE]),
+            chunk: Box::new([0; driver::READ_CHUNK_SIZE]),
         };
         (handle, lease_generation, blocking_driver)
     }

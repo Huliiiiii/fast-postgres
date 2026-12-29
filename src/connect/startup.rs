@@ -8,7 +8,7 @@ use postgres_protocol::message::backend::{
 use postgres_protocol::message::frontend;
 
 use crate::error::{DatabaseError, ProtocolError};
-use crate::wire::{TransactionStatus, parse_error};
+use crate::wire;
 
 use super::ConnectError;
 
@@ -70,7 +70,7 @@ pub(super) enum StartupServerMessage<'a> {
     /// After authentication, PostgreSQL sends the backend PID and secret key used to cancel a query.
     /// The driver accepts this message while waiting for readiness and discards the credentials.
     BackendKeyData,
-    ReadyForQuery(TransactionStatus),
+    ReadyForQuery(wire::TransactionStatus),
     Unexpected,
 }
 
@@ -87,13 +87,13 @@ impl<'a> StartupServerMessage<'a> {
                 Self::Authentication(message)
             }
             ERROR_RESPONSE_TAG => {
-                let (error, _) = parse_error(body)?;
+                let (error, _) = wire::parse_error(body)?;
                 Self::Error(error)
             }
             NOTICE_RESPONSE_TAG => Self::Notice,
             BACKEND_KEY_DATA_TAG => Self::BackendKeyData,
             READY_FOR_QUERY_TAG => {
-                Self::ReadyForQuery(TransactionStatus::parse_ready_for_query(body)?)
+                Self::ReadyForQuery(wire::TransactionStatus::parse_ready_for_query(body)?)
             }
             _ => Self::Unexpected,
         };
@@ -108,8 +108,8 @@ pub(super) enum Startup<'a> {
     },
     ScramContinue(ScramSha256),
     ScramFinal(ScramSha256),
-    AuthenticationOk,
-    ReadyForQuery,
+    AwaitingAuthenticationOk,
+    AwaitingReadyForQuery,
 }
 
 pub(super) enum StartupAction<'a> {
@@ -173,7 +173,7 @@ impl<'a> Startup<'a> {
 
         match message {
             AuthMessage::Ok => {
-                return Ok(StartupAction::Read(Self::ReadyForQuery));
+                return Ok(StartupAction::Read(Self::AwaitingReadyForQuery));
             }
             AuthMessage::CleartextPassword => {
                 frontend::password_message(password()?, &mut bytes).map_err(|source| {
@@ -209,7 +209,7 @@ impl<'a> Startup<'a> {
 
         Ok(StartupAction::Write {
             bytes,
-            startup: Self::AuthenticationOk,
+            startup: Self::AwaitingAuthenticationOk,
         })
     }
 
@@ -238,7 +238,7 @@ impl<'a> Startup<'a> {
         scram.finish(verifier).map_err(|source| {
             ConnectError::with_source("failed to process the server's final SCRAM message", source)
         })?;
-        Ok(StartupAction::Read(Self::AuthenticationOk))
+        Ok(StartupAction::Read(Self::AwaitingAuthenticationOk))
     }
 
     pub(super) fn receive(
@@ -270,25 +270,25 @@ impl<'a> Startup<'a> {
                 }
                 _ => Err(ConnectError::new("expected AuthenticationSASLFinal")),
             },
-            Self::AuthenticationOk => match message {
+            Self::AwaitingAuthenticationOk => match message {
                 StartupServerMessage::Authentication(AuthMessage::Ok) => {
-                    Ok(StartupAction::Read(Self::ReadyForQuery))
+                    Ok(StartupAction::Read(Self::AwaitingReadyForQuery))
                 }
                 _ => Err(ConnectError::new("expected AuthenticationOk")),
             },
-            Self::ReadyForQuery => match message {
+            Self::AwaitingReadyForQuery => match message {
                 StartupServerMessage::BackendKeyData => {
-                    Ok(StartupAction::Read(Self::ReadyForQuery))
+                    Ok(StartupAction::Read(Self::AwaitingReadyForQuery))
                 }
-                StartupServerMessage::ReadyForQuery(TransactionStatus::Idle) => {
+                StartupServerMessage::ReadyForQuery(wire::TransactionStatus::Idle) => {
                     Ok(StartupAction::Ready)
                 }
-                StartupServerMessage::ReadyForQuery(TransactionStatus::InTransaction) => {
+                StartupServerMessage::ReadyForQuery(wire::TransactionStatus::InTransaction) => {
                     Err(ConnectError::new(
                         "expected an idle session after authentication, but ReadyForQuery reported an active transaction",
                     ))
                 }
-                StartupServerMessage::ReadyForQuery(TransactionStatus::Failed) => {
+                StartupServerMessage::ReadyForQuery(wire::TransactionStatus::Failed) => {
                     Err(ConnectError::new(
                         "expected an idle session after authentication, but ReadyForQuery reported a failed transaction",
                     ))

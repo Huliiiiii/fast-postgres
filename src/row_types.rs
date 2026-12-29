@@ -1,11 +1,11 @@
 use crate::params::TypeRepr;
-use crate::wire::{DecodeError, Row};
+use crate::wire;
 
 mod sealed {
-    use crate::wire::{DecodeError, Row};
+    use crate::wire;
 
     pub trait Decode<V> {
-        fn decode(row: Row<'_>) -> Result<V, DecodeError>;
+        fn decode(row: wire::Row<'_>) -> Result<V, wire::DecodeError>;
     }
 }
 
@@ -28,7 +28,7 @@ impl RowTypes for () {
 }
 
 impl sealed::Decode<()> for () {
-    fn decode(_: Row<'_>) -> Result<(), DecodeError> {
+    fn decode(_: wire::Row<'_>) -> Result<(), wire::DecodeError> {
         Ok(())
     }
 }
@@ -42,7 +42,7 @@ macro_rules! row_tuples {
 
         impl<$($marker: TypeRepr),+> sealed::Decode<($($marker::Output,)+)> for ($($marker,)+) {
             #[inline]
-            fn decode(row: Row<'_>) -> Result<($($marker::Output,)+), DecodeError> {
+            fn decode(row: wire::Row<'_>) -> Result<($($marker::Output,)+), wire::DecodeError> {
                 Ok(($($marker::decode($index, row.raw_value($index))?,)+))
             }
         }

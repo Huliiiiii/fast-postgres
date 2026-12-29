@@ -5,6 +5,8 @@ use std::num::NonZeroU32;
 use bytes::BytesMut;
 use postgres_types::{Format, IsNull, ToSql, Type};
 
+use crate::wire;
+
 mod array;
 #[cfg(feature = "jiff")]
 mod jiff;
@@ -15,7 +17,7 @@ mod sealed {
     use postgres_types::{FromSql, ToSql, Type};
 
     use super::{BytesMut, Error, IsNull, ParameterTypes};
-    use crate::wire::{DecodeError, decode_value};
+    use crate::wire;
 
     pub trait TypeRepr: 'static {
         const PG_TYPE: Type;
@@ -24,8 +26,8 @@ mod sealed {
         type Input<'a>: Send + Sync + ToSql + 'a;
         type Output: for<'row> FromSql<'row> + 'static;
 
-        fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, DecodeError> {
-            decode_value(index, Self::PG_TYPE_REF, raw)
+        fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, wire::DecodeError> {
+            wire::decode_value(index, Self::PG_TYPE_REF, raw)
         }
     }
 
@@ -89,7 +91,7 @@ impl<T: ArrayType> TypeRepr for Array<T> {
     type Input<'a> = &'a [T::Input<'a>];
     type Output = Vec<T::Output>;
 
-    fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, crate::DecodeError> {
+    fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, wire::DecodeError> {
         T::decode_array(index, raw)
     }
 }
@@ -121,8 +123,8 @@ where
 
 #[cfg(feature = "simd-utf8")]
 #[inline]
-fn decode_text(index: usize, raw: Option<&[u8]>) -> Result<String, crate::DecodeError> {
-    crate::wire::decode_value::<crate::SimdText<'_>>(index, Text::PG_TYPE_REF, raw)
+fn decode_text(index: usize, raw: Option<&[u8]>) -> Result<String, wire::DecodeError> {
+    wire::decode_value::<crate::SimdText<'_>>(index, Text::PG_TYPE_REF, raw)
         .map(|text| text.0.to_owned())
 }
 
@@ -156,7 +158,7 @@ macro_rules! builtin_types {
                 $(
                     $(#[$attr])*
                     #[inline]
-                    fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, crate::DecodeError> {
+                    fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, wire::DecodeError> {
                         $decode(index, raw)
                     }
                 )?
@@ -314,7 +316,7 @@ impl<T: TypeRepr> TypeRepr for Nullable<T> {
     type Input<'a> = Option<T::Input<'a>>;
     type Output = Option<T::Output>;
 
-    fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, crate::DecodeError> {
+    fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, wire::DecodeError> {
         raw.map(|bytes| T::decode(index, Some(bytes))).transpose()
     }
 }

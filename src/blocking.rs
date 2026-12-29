@@ -4,20 +4,20 @@ use futures_util::StreamExt;
 
 use crate::RowTypes;
 use crate::client::{PrepareError, QueryError, RowDecoder, Statement, TypedDecoder};
-use crate::driver::BlockingDriver;
+use crate::driver;
 use crate::error::{ExecuteError, RequestError, SubmitError};
 use crate::params::ParameterTypes;
-use crate::wire::{DecodeError, Row};
+use crate::wire;
 
 /// A PostgreSQL client that runs one command at a time on a blocking transport.
 pub struct Client<S> {
     client: crate::Client,
-    driver: BlockingDriver<S>,
+    driver: driver::BlockingDriver<S>,
 }
 
 impl<S: Read + Write> Client<S> {
     pub(crate) fn attach(transport: S) -> Self {
-        let (handle, lease_generation, driver) = BlockingDriver::attach(transport);
+        let (handle, lease_generation, driver) = driver::BlockingDriver::attach(transport);
         let client = crate::Client::new(handle, lease_generation);
         Self { client, driver }
     }
@@ -77,9 +77,9 @@ impl<S: Read + Write> Client<S> {
 }
 
 /// A query with typed parameters on a blocking client.
-#[must_use = "call decode or decode_as to submit the query"]
+#[must_use = "unused queries are never submitted"]
 pub struct Query<'client, 'statement, 'params, S, P: ParameterTypes> {
-    driver: &'client mut BlockingDriver<S>,
+    driver: &'client mut driver::BlockingDriver<S>,
     query: crate::Query<'client, 'statement, 'params, P>,
 }
 
@@ -87,7 +87,7 @@ impl<'client, S: Read + Write, P: ParameterTypes> Query<'client, '_, '_, S, P> {
     /// Queues the query and returns an iterator that calls `decode` for each row.
     pub fn decode<T, F>(self, decode: F) -> Result<Rows<'client, S, F>, SubmitError>
     where
-        F: for<'row> FnMut(Row<'row>) -> Result<T, DecodeError>,
+        F: for<'row> FnMut(wire::Row<'row>) -> Result<T, wire::DecodeError>,
     {
         let rows = self.driver.run(self.query.decode(decode))?;
         Ok(Rows {
@@ -123,7 +123,7 @@ impl<'client, S: Read + Write, P: ParameterTypes> Query<'client, '_, '_, S, P> {
     }
 }
 
-struct DriverGuard<'client, S>(&'client mut BlockingDriver<S>);
+struct DriverGuard<'client, S>(&'client mut driver::BlockingDriver<S>);
 
 // Keep the client borrowed until the row receiver is dropped.
 impl<S> Drop for DriverGuard<'_, S> {
@@ -147,7 +147,7 @@ impl<S> Drop for DriverGuard<'_, S> {
 ///     client.execute::<()>("SELECT 2", ()).unwrap();
 /// }
 /// ```
-#[must_use = "iterate over the rows or call collect_all or discard to run the query"]
+#[must_use = "consume or discard the rows to run the query"]
 pub struct Rows<'client, S, D> {
     rows: crate::Rows<'client, D>,
     driver: DriverGuard<'client, S>,

@@ -4,12 +4,12 @@ use std::marker::PhantomData;
 use crate::RowTypes;
 use crate::error::SubmitError;
 use crate::params::ParameterTypes;
-use crate::wire::{DecodeError, Row};
+use crate::wire;
 
 use super::scope::QueryStatement;
 use super::{RequestScope, Rows, TypedRows};
 
-#[must_use = "call decode or decode_as and await the returned future to submit the query"]
+#[must_use = "unused queries are never submitted"]
 pub struct Query<'client, 'statement, 'params, P: ParameterTypes> {
     scope: RequestScope<'client>,
     statement: QueryStatement<'statement>,
@@ -35,7 +35,7 @@ impl<'client, 'statement, 'params, P: ParameterTypes> Query<'client, 'statement,
         decode: F,
     ) -> impl Future<Output = Result<Rows<'client, F>, SubmitError>>
     where
-        F: for<'row> FnMut(Row<'row>) -> Result<T, DecodeError>,
+        F: for<'row> FnMut(wire::Row<'row>) -> Result<T, wire::DecodeError>,
     {
         self.scope
             .query::<P, _>(self.statement, self.params, decode)

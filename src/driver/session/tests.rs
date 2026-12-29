@@ -6,18 +6,16 @@ use asyncband::mpsc;
 use bytes::Bytes;
 use futures_channel::oneshot;
 
-use crate::driver::{
-    ControlMessage, RESULT_QUEUE_CAPACITY, Request, RequestCommand, TransactionFinishRequest,
-};
+use crate::driver;
 use crate::error::{DispatchFailure, ProtocolError, RequestError};
-use crate::wire::{self, HEADER_LEN, TARGET_ROW_BATCH_BYTES};
+use crate::wire;
 
 use super::{DEFAULT_CLEANUP_TIMEOUT, Session, SessionStep, WriteAction};
 
 fn return_lease(session: &mut Session, now: Instant) -> oneshot::Receiver<u64> {
     let (lease_return_tx, lease_return_rx) = oneshot::channel();
     session.control(
-        ControlMessage::ReturnLease {
+        driver::ControlMessage::ReturnLease {
             lease_generation: 1,
             on_return: Box::new(move |generation| {
                 let _ = lease_return_tx.send(generation);
@@ -33,11 +31,11 @@ fn stage_query(
     now: Instant,
 ) -> oneshot::Receiver<Result<Option<u64>, RequestError>> {
     let (completion_tx, completion_rx) = oneshot::channel();
-    session.receive_request(Some(Request {
+    session.receive_request(Some(driver::Request {
         lease_generation: 1,
         scope_id: 0,
         bytes: Bytes::from_static(b"request"),
-        command: RequestCommand::Query {
+        command: driver::RequestCommand::Query {
             named_statement: None,
             row_events_tx: None,
             completion_tx,
@@ -135,11 +133,11 @@ fn malformed_messages_gain_operation_context_only_after_a_request_starts_writing
         let mut session = Session::new();
         let now = Instant::now();
         let (completion_tx, _completion_rx) = oneshot::channel();
-        session.receive_request(Some(Request {
+        session.receive_request(Some(driver::Request {
             lease_generation: 1,
             scope_id: 0,
             bytes: Bytes::from_static(b"request"),
-            command: RequestCommand::Query {
+            command: driver::RequestCommand::Query {
                 named_statement: None,
                 row_events_tx: None,
                 completion_tx,
@@ -179,11 +177,11 @@ fn an_older_ready_and_a_partial_request_error_reach_their_own_queries() {
     let now = Instant::now();
     let submit = |session: &mut Session| {
         let (completion_tx, completion_rx) = oneshot::channel();
-        session.receive_request(Some(Request {
+        session.receive_request(Some(driver::Request {
             lease_generation: 1,
             scope_id: 0,
             bytes: Bytes::from_static(b"request"),
-            command: RequestCommand::Query {
+            command: driver::RequestCommand::Query {
                 named_statement: None,
                 row_events_tx: None,
                 completion_tx,
@@ -286,11 +284,11 @@ fn lease_return_drains_partially_written_queries_before_reuse() {
         let submit = |session: &mut Session, lease, bytes: &'static [u8]| {
             let (completion_tx, completion_rx) = oneshot::channel();
             assert!(session.can_receive_request());
-            session.receive_request(Some(Request {
+            session.receive_request(Some(driver::Request {
                 lease_generation: lease,
                 scope_id: 0,
                 bytes: Bytes::from_static(bytes),
-                command: RequestCommand::Query {
+                command: driver::RequestCommand::Query {
                     named_statement: None,
                     row_events_tx: None,
                     completion_tx,
@@ -340,7 +338,7 @@ fn lease_return_drains_partially_written_queries_before_reuse() {
         let mut lease_return_rx = lease_return_rx.unwrap();
 
         let return_deadline = now + DEFAULT_CLEANUP_TIMEOUT;
-        let drain_deadline = now + expected_timeout;
+        let lease_drain_deadline = now + expected_timeout;
         let finish_at = if expected_timeout == DEFAULT_CLEANUP_TIMEOUT {
             now + drain_grace + Duration::from_millis(1)
         } else {
@@ -348,7 +346,7 @@ fn lease_return_drains_partially_written_queries_before_reuse() {
         };
         assert!(matches!(
             session.advance(|| finish_at).unwrap(),
-            SessionStep::Wait { cleanup_deadline: Some(time) } if time == drain_deadline
+            SessionStep::Wait { cleanup_deadline: Some(time) } if time == lease_drain_deadline
         ));
         session.wrote(Ok(5)).unwrap();
         receive(&mut session, b"Z\0\0\0\x05I", finish_at);
@@ -407,11 +405,11 @@ fn a_query_completes_with_fragmented_io() {
     let now = Instant::now();
     let bytes = wire::simple("UPDATE items SET value = 1").unwrap();
     let (completion_tx, mut completion_rx) = oneshot::channel();
-    session.receive_request(Some(Request {
+    session.receive_request(Some(driver::Request {
         lease_generation: 1,
         scope_id: 0,
         bytes: bytes.clone(),
-        command: RequestCommand::Query {
+        command: driver::RequestCommand::Query {
             named_statement: None,
             row_events_tx: None,
             completion_tx,
@@ -443,12 +441,12 @@ fn a_query_with_a_closed_row_receiver_keeps_waiting_for_completion() {
     let bytes = wire::simple("SELECT WHERE false").unwrap();
     let write_len = bytes.len();
     let (completion_tx, mut completion_rx) = oneshot::channel();
-    let (row_events_tx, row_events_rx) = mpsc::bounded(RESULT_QUEUE_CAPACITY);
-    session.receive_request(Some(Request {
+    let (row_events_tx, row_events_rx) = mpsc::bounded(driver::RESULT_QUEUE_CAPACITY);
+    session.receive_request(Some(driver::Request {
         lease_generation: 1,
         scope_id: 0,
         bytes,
-        command: RequestCommand::Query {
+        command: driver::RequestCommand::Query {
             named_statement: None,
             row_events_tx: Some(row_events_tx),
             completion_tx,
@@ -477,12 +475,12 @@ fn dropping_query_completion_lets_the_session_drain_a_blocked_row_stream() {
     let bytes = wire::simple("SELECT 42").unwrap();
     let write_len = bytes.len();
     let (completion_tx, completion_rx) = oneshot::channel();
-    let (row_events_tx, _row_events_rx) = mpsc::bounded(RESULT_QUEUE_CAPACITY);
-    session.receive_request(Some(Request {
+    let (row_events_tx, _row_events_rx) = mpsc::bounded(driver::RESULT_QUEUE_CAPACITY);
+    session.receive_request(Some(driver::Request {
         lease_generation: 1,
         scope_id: 0,
         bytes,
-        command: RequestCommand::Query {
+        command: driver::RequestCommand::Query {
             named_statement: None,
             row_events_tx: Some(row_events_tx),
             completion_tx,
@@ -497,13 +495,13 @@ fn dropping_query_completion_lets_the_session_drain_a_blocked_row_stream() {
     session.wrote(Ok(write_len)).unwrap();
     session.flushed(Ok(())).unwrap();
 
-    let row_length = TARGET_ROW_BATCH_BYTES / 2;
+    let row_length = wire::TARGET_ROW_BATCH_BYTES / 2;
     let mut row = vec![0; row_length];
     row[0] = b'D';
-    row[1..HEADER_LEN].copy_from_slice(&((row_length - 1) as u32).to_be_bytes());
+    row[1..wire::HEADER_LEN].copy_from_slice(&((row_length - 1) as u32).to_be_bytes());
     row[6] = 1;
     row[7..11].copy_from_slice(&((row_length - 11) as u32).to_be_bytes());
-    for _ in 0..=RESULT_QUEUE_CAPACITY {
+    for _ in 0..=driver::RESULT_QUEUE_CAPACITY {
         session.receive_data(&row).unwrap();
         assert!(matches!(
             session.advance(|| now).unwrap(),
@@ -539,16 +537,16 @@ fn dropping_query_completion_lets_the_session_drain_a_blocked_row_stream() {
 }
 
 #[test]
-fn abandoned_queries_share_one_drain_deadline_from_lease_return() {
+fn abandoned_queries_share_one_lease_drain_deadline_from_lease_return() {
     let mut session = Session::new();
     let now = Instant::now();
     let submit = |session: &mut Session, written| {
         let (completion_tx, completion_rx) = oneshot::channel();
-        session.receive_request(Some(Request {
+        session.receive_request(Some(driver::Request {
             lease_generation: 1,
             scope_id: 0,
             bytes: Bytes::from_static(b"request"),
-            command: RequestCommand::Query {
+            command: driver::RequestCommand::Query {
                 named_statement: None,
                 row_events_tx: None,
                 completion_tx,
@@ -603,12 +601,12 @@ fn lease_return_preserves_an_earlier_query_abandonment_deadline() {
     let bytes = wire::simple("SELECT 1").unwrap();
     let write_len = bytes.len();
     let (completion_tx, completion_rx) = oneshot::channel();
-    let (row_events_tx, row_events_rx) = mpsc::bounded(RESULT_QUEUE_CAPACITY);
-    session.receive_request(Some(Request {
+    let (row_events_tx, row_events_rx) = mpsc::bounded(driver::RESULT_QUEUE_CAPACITY);
+    session.receive_request(Some(driver::Request {
         lease_generation: 1,
         scope_id: 0,
         bytes,
-        command: RequestCommand::Query {
+        command: driver::RequestCommand::Query {
             named_statement: None,
             row_events_tx: Some(row_events_tx),
             completion_tx,
@@ -649,11 +647,11 @@ fn lease_return_waits_for_a_sent_commit_past_the_query_drain_grace() {
     let mut session = Session::new();
     let now = Instant::now();
     let (begin_completion_tx, mut begin_completion_rx) = oneshot::channel();
-    session.receive_request(Some(Request {
+    session.receive_request(Some(driver::Request {
         lease_generation: 1,
         scope_id: 0,
         bytes: Bytes::new(),
-        command: RequestCommand::Begin {
+        command: driver::RequestCommand::Begin {
             id: 1,
             completion_tx: begin_completion_tx,
         },
@@ -670,11 +668,13 @@ fn lease_return_waits_for_a_sent_commit_past_the_query_drain_grace() {
     begin_completion_rx.try_recv().unwrap().unwrap().unwrap();
 
     let (commit_completion_tx, mut commit_completion_rx) = oneshot::channel();
-    session.receive_request(Some(Request {
+    session.receive_request(Some(driver::Request {
         lease_generation: 1,
         scope_id: 1,
         bytes: Bytes::new(),
-        command: RequestCommand::Finish(TransactionFinishRequest::Commit(commit_completion_tx)),
+        command: driver::RequestCommand::Finish(driver::TransactionFinishRequest::Commit(
+            commit_completion_tx,
+        )),
     }));
     session.advance(|| now).unwrap();
     let WriteAction::Write(commit) = session.next_write_action() else {

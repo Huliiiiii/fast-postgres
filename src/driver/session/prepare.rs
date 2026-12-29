@@ -4,7 +4,7 @@ use futures_channel::oneshot;
 
 use crate::client::{NamedStatement, ParsedStatement, PrepareError, StatementHandle};
 use crate::error::{ProtocolError, RequestError, SessionEnd};
-use crate::wire::ColumnMeta;
+use crate::wire;
 
 use super::receive::BackendReceiver;
 
@@ -32,7 +32,7 @@ pub(super) enum PrepareMessage<'a> {
         length: usize,
         operation: Option<&'static str>,
     },
-    RowDescription(Option<Arc<[ColumnMeta]>>),
+    RowDescription(Option<Arc<[wire::ColumnMeta]>>),
     NoData,
 }
 
@@ -125,7 +125,7 @@ impl PrepareResponse {
     fn receive_result_description(
         &mut self,
         name: &str,
-        columns: Option<Arc<[ColumnMeta]>>,
+        columns: Option<Arc<[wire::ColumnMeta]>>,
     ) -> Result<(), SessionEnd> {
         if let Self::Parsed {
             statement,

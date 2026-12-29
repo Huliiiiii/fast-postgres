@@ -19,10 +19,10 @@ use postgres_protocol::message::backend::{
     PARAMETER_STATUS_TAG, READY_FOR_QUERY_TAG,
 };
 
-use super::{ControlMessage, Request, RequestCommand, RowStreamEvent, TransactionFinishRequest};
 use crate::client::PrepareError;
+use crate::driver;
 use crate::error::{DispatchFailure, ProtocolError, RequestError, SessionEnd};
-use crate::wire::{self, BackendDecodeError, BackendMessage, CommandTag, TransactionStatus};
+use crate::wire;
 
 use self::flight::{FinishCommand, Flight, InFlight, TransactionFinishAction};
 use self::lease::LeaseState;
@@ -44,12 +44,12 @@ const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The driver leaves later requests in the channel while this slot is occupied.
 enum RequestSlot {
     Empty,
-    Pending(Request),
+    Pending(driver::Request),
     Closed,
 }
 
 impl RequestSlot {
-    fn take_pending(&mut self) -> Option<Request> {
+    fn take_pending(&mut self) -> Option<driver::Request> {
         match std::mem::replace(self, Self::Empty) {
             Self::Pending(request) => Some(request),
             state => {
@@ -99,7 +99,7 @@ impl Session {
     }
 
     pub(super) fn is_awaiting_response(&self) -> bool {
-        self.flights.has_written_flight()
+        self.flights.has_fully_written_request()
     }
 
     pub(super) fn backend_receiver(&self) -> &BackendReceiver {
@@ -117,20 +117,20 @@ impl Session {
                 InFlight::Query {
                     row_events_tx,
                     completion_tx,
-                    abandon_deadline,
+                    drain_deadline,
                     ..
                 },
-            sent: true,
+            maybe_sent: true,
             ..
         }) = self.flights.front_mut()
         else {
             return;
         };
-        if abandon_deadline.is_some() || !completion_tx.is_canceled() {
+        if drain_deadline.is_some() || !completion_tx.is_canceled() {
             return;
         }
 
-        *abandon_deadline = Some(now() + DEFAULT_CLEANUP_TIMEOUT);
+        *drain_deadline = Some(now() + DEFAULT_CLEANUP_TIMEOUT);
         *row_events_tx = None;
         self.backend_receiver.discard_delivery();
     }
@@ -145,7 +145,7 @@ impl Session {
         match &mut self.flights.front_mut()?.kind {
             InFlight::Query {
                 completion_tx,
-                abandon_deadline: None,
+                drain_deadline: None,
                 ..
             } => Some(completion_tx),
             _ => None,
@@ -167,7 +167,7 @@ impl Session {
             .next_write_action(self.cleanup_deadline.is_some(), self.needs_flush)
     }
 
-    pub(super) fn receive_request(&mut self, request: Option<Request>) {
+    pub(super) fn receive_request(&mut self, request: Option<driver::Request>) {
         assert!(
             self.can_receive_request(),
             "the request slot must be empty before receiving another request"
@@ -199,7 +199,7 @@ impl Session {
 
     pub(super) fn complete_row_delivery(
         &mut self,
-        permit: Option<mpsc::Permit<'_, RowStreamEvent>>,
+        permit: Option<mpsc::Permit<'_, driver::RowStreamEvent>>,
     ) {
         self.backend_receiver.complete_row_delivery(permit);
     }
@@ -235,9 +235,13 @@ impl Session {
             .get_or_insert_with(|| now() + DEFAULT_CLEANUP_TIMEOUT);
     }
 
-    pub(super) fn control(&mut self, message: ControlMessage, now: impl FnOnce() -> Instant) {
+    pub(super) fn control(
+        &mut self,
+        message: driver::ControlMessage,
+        now: impl FnOnce() -> Instant,
+    ) {
         match message {
-            ControlMessage::AbortScope {
+            driver::ControlMessage::AbortScope {
                 lease_generation,
                 scope_id,
             } if lease_generation == self.lease.generation() => {
@@ -245,17 +249,17 @@ impl Session {
                     self.discard_query_rows();
                     self.start_cleanup_deadline(now);
                 } else if self.flights.iter().any(|flight| {
-                    flight.sent
+                    flight.maybe_sent
                         && matches!(flight.kind, InFlight::Begin { id, .. } if id == scope_id)
                 }) {
                     self.start_cleanup_deadline(now);
                 }
             }
-            ControlMessage::CloseStatement {
+            driver::ControlMessage::CloseStatement {
                 lease_generation,
                 name,
             } => self.lease.queue_statement_for_close(lease_generation, name),
-            ControlMessage::ReturnLease {
+            driver::ControlMessage::ReturnLease {
                 lease_generation,
                 on_return,
             } => self.return_lease(lease_generation, on_return, now),
@@ -266,7 +270,7 @@ impl Session {
     fn stage_transaction_finish(&mut self, scope_index: usize, action: TransactionFinishAction) {
         let commit_requested = matches!(
             action,
-            TransactionFinishAction::Requested(TransactionFinishRequest::Commit(_))
+            TransactionFinishAction::Requested(driver::TransactionFinishRequest::Commit(_))
         );
         let command = if scope_index == 0 {
             if commit_requested {
@@ -289,7 +293,7 @@ impl Session {
         self.flights.stage(flight, bytes);
     }
 
-    fn schedule_request(&mut self, request: Request, now: impl FnOnce() -> Instant) {
+    fn schedule_request(&mut self, request: driver::Request, now: impl FnOnce() -> Instant) {
         if request.command.is_disconnected() {
             return;
         }
@@ -306,16 +310,16 @@ impl Session {
 
         let transition = matches!(
             request.command,
-            RequestCommand::Begin { .. } | RequestCommand::Finish(_)
+            driver::RequestCommand::Begin { .. } | driver::RequestCommand::Finish(_)
         );
         if transition && !self.flights.is_empty() {
             self.request_slot = RequestSlot::Pending(request);
             return;
         }
 
-        let Request { bytes, command, .. } = request;
+        let driver::Request { bytes, command, .. } = request;
         match command {
-            RequestCommand::Query {
+            driver::RequestCommand::Query {
                 named_statement,
                 row_events_tx,
                 completion_tx,
@@ -324,11 +328,11 @@ impl Session {
                     named_statement,
                     row_events_tx,
                     completion_tx,
-                    abandon_deadline: None,
+                    drain_deadline: None,
                 });
                 self.flights.stage(flight, bytes);
             }
-            RequestCommand::Prepare {
+            driver::RequestCommand::Prepare {
                 statement,
                 oids,
                 completion_tx,
@@ -339,7 +343,7 @@ impl Session {
                 });
                 self.flights.stage(flight, bytes);
             }
-            RequestCommand::Begin { id, completion_tx } => {
+            driver::RequestCommand::Begin { id, completion_tx } => {
                 let bytes = match self.transaction.begin_message(id) {
                     Ok(bytes) => bytes,
                     Err(error) => {
@@ -351,13 +355,13 @@ impl Session {
                 self.flights
                     .stage(Flight::new(InFlight::Begin { id, completion_tx }), bytes);
             }
-            RequestCommand::Finish(request) => {
+            driver::RequestCommand::Finish(request) => {
                 let scope_index = self
                     .transaction
                     .current_scope_index()
                     .expect("finishing a matched scope requires an open transaction");
 
-                let commit = matches!(request, TransactionFinishRequest::Commit(_));
+                let commit = matches!(request, driver::TransactionFinishRequest::Commit(_));
                 if commit && self.transaction.requires_rollback(scope_index) {
                     self.start_cleanup_deadline(now);
                     self.stage_transaction_finish(
@@ -422,9 +426,9 @@ impl Session {
         Ok(())
     }
 
-    fn complete_sync(
+    fn handle_ready_for_query(
         &mut self,
-        status: TransactionStatus,
+        status: wire::TransactionStatus,
         now: impl FnOnce() -> Instant,
     ) -> Result<(), SessionEnd> {
         let flight = self.flights.pop_ready()?;
@@ -434,7 +438,7 @@ impl Session {
             flight.kind,
             InFlight::Query { .. } | InFlight::Prepare { .. } | InFlight::Close
         ) && !self.transaction.is_empty()
-            && status == TransactionStatus::Idle
+            && status == wire::TransactionStatus::Idle
         {
             let operation = flight.kind.operation();
             let status = status.description();
@@ -483,11 +487,13 @@ impl Session {
                 if let Some(error) = flight.error {
                     return Err(SessionEnd::reset(error));
                 }
-                if status != TransactionStatus::Idle || flight.tag != Some(CommandTag::DiscardAll) {
+                if status != wire::TransactionStatus::Idle
+                    || flight.tag != Some(wire::CommandTag::DiscardAll)
+                {
                     let command = flight
                         .tag
                         .as_ref()
-                        .map_or("missing", CommandTag::diagnostic_label);
+                        .map_or("missing", wire::CommandTag::diagnostic_label);
                     let status = status.description();
                     return Err(SessionEnd::protocol(ProtocolError::new(format!(
                         "lease reset requires CommandComplete for DISCARD ALL and an idle \
@@ -513,7 +519,7 @@ impl Session {
             ))
         })?;
 
-        let operation = flight.sent.then(|| flight.kind.operation());
+        let operation = flight.maybe_sent.then(|| flight.kind.operation());
         let InFlight::Prepare { response, .. } = &mut flight.kind else {
             return Err(flight.kind.unexpected_message("ParameterDescription"));
         };
@@ -535,28 +541,28 @@ impl Session {
             .backend_receiver
             .decode(tag, length)
             .map_err(|error| match error {
-                BackendDecodeError::Protocol(source) => {
+                wire::BackendDecodeError::Protocol(source) => {
                     let operation = self
                         .flights
                         .front()
-                        .filter(|flight| flight.sent)
+                        .filter(|flight| flight.maybe_sent)
                         .map(|flight| flight.kind.operation());
                     SessionEnd::decode_message(operation, source)
                 }
-                BackendDecodeError::UnsupportedClientEncoding { reported } => {
+                wire::BackendDecodeError::UnsupportedClientEncoding { reported } => {
                     SessionEnd::unsupported_client_encoding(reported)
                 }
             })?;
 
         match message {
-            BackendMessage::Other(
+            wire::BackendMessage::Other(
                 PARAMETER_STATUS_TAG | NOTICE_RESPONSE_TAG | NOTIFICATION_RESPONSE_TAG,
             ) => {}
-            BackendMessage::Ready(status) => {
+            wire::BackendMessage::Ready(status) => {
                 self.backend_receiver.consume_frame(length);
-                return self.complete_sync(status, now);
+                return self.handle_ready_for_query(status, now);
             }
-            BackendMessage::Error { error, fatal: true } => {
+            wire::BackendMessage::Error { error, fatal: true } => {
                 return Err(SessionEnd::fatal(error));
             }
             message => {
@@ -594,19 +600,20 @@ impl Session {
         }
 
         let returning = self.lease.is_returning();
-        let abandon_deadline = self
+        let query_drain_deadline = self
             .flights
             .front()
-            .filter(|flight| !returning || flight.sent)
-            .and_then(Flight::query_abandon_deadline);
+            .filter(|flight| !returning || flight.maybe_sent)
+            .and_then(Flight::query_drain_deadline);
         let deadline = self
             .cleanup_deadline
             .into_iter()
-            .chain(abandon_deadline)
+            .chain(query_drain_deadline)
             .min();
 
         // Check here because draining buffered responses can bypass the driver's wait loop.
-        if returning && abandon_deadline.is_some() && deadline.is_some_and(|time| time <= now()) {
+        if returning && query_drain_deadline.is_some() && deadline.is_some_and(|time| time <= now())
+        {
             return Err(SessionEnd::cleanup_timeout());
         }
 

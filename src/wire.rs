@@ -210,14 +210,14 @@ pub(crate) fn decode_value<'row, T: FromSql<'row>>(
 pub struct Row<'row> {
     columns: &'row [ColumnMeta],
     data: &'row [u8],
-    values: &'row [Option<Range<usize>>],
+    value_ranges: &'row [Option<Range<usize>>],
 }
 
 impl<'row> Row<'row> {
     pub(crate) fn new(
         columns: &'row [ColumnMeta],
         data: &'row [u8],
-        values: &'row mut Vec<Option<Range<usize>>>,
+        value_ranges: &'row mut Vec<Option<Range<usize>>>,
     ) -> Result<Self, ProtocolError> {
         let mut remaining = data;
         let count = remaining
@@ -230,8 +230,8 @@ impl<'row> Row<'row> {
             ));
         }
 
-        values.clear();
-        values.reserve(columns.len());
+        value_ranges.clear();
+        value_ranges.reserve(columns.len());
 
         for _ in 0..count {
             let length = remaining.try_get_i32().map_err(|source| {
@@ -239,7 +239,7 @@ impl<'row> Row<'row> {
             })?;
 
             if length == -1 {
-                values.push(None);
+                value_ranges.push(None);
                 continue;
             }
 
@@ -253,7 +253,7 @@ impl<'row> Row<'row> {
                 .ok_or(ProtocolError::new("truncated DataRow value"))?;
 
             let end = offset + length;
-            values.push(Some(offset..end));
+            value_ranges.push(Some(offset..end));
         }
 
         if !remaining.is_empty() {
@@ -263,7 +263,7 @@ impl<'row> Row<'row> {
         Ok(Self {
             columns,
             data,
-            values,
+            value_ranges,
         })
     }
 
@@ -275,7 +275,7 @@ impl<'row> Row<'row> {
     /// `None` means SQL `NULL`.
     fn try_get_raw(&self, index: usize) -> Result<Option<&'row [u8]>, DecodeError> {
         let range = self
-            .values
+            .value_ranges
             .get(index)
             .ok_or_else(|| DecodeError::at_column(index, ColumnDecodeError::ColumnNotFound))?;
 
@@ -284,7 +284,7 @@ impl<'row> Row<'row> {
 
     #[inline(always)]
     pub(crate) fn raw_value(&self, index: usize) -> Option<&'row [u8]> {
-        self.values[index]
+        self.value_ranges[index]
             .as_ref()
             .map(|range| &self.data[range.clone()])
     }
@@ -822,8 +822,7 @@ fn check_parse_length(name_bytes: usize, sql_bytes: usize, count: u16) -> Result
     Ok(())
 }
 
-/// Parses a SQL statement and prepares it for execution.
-fn parse(
+fn write_parse_message(
     sql: &str,
     name: &str,
     param_types: impl ExactSizeIterator<Item = u32>,
@@ -893,7 +892,7 @@ pub(crate) fn query(
 
     let name = match query {
         Query::Text { sql, oids } => {
-            parse(sql, "", oids.iter().copied(), &mut buffer)?;
+            write_parse_message(sql, "", oids.iter().copied(), &mut buffer)?;
             ""
         }
         Query::Prepared { statement_name } => statement_name,
@@ -965,7 +964,7 @@ pub(crate) fn query(
 
 pub(crate) fn prepare(sql: &str, name: &str, oids: &[u32]) -> Result<Bytes, SubmitError> {
     let mut buffer = BytesMut::new();
-    parse(sql, name, oids.iter().copied(), &mut buffer)?;
+    write_parse_message(sql, name, oids.iter().copied(), &mut buffer)?;
     frontend::describe(b'S', name, &mut buffer)
         .expect("the name accepted by Parse should also fit in Describe without embedded NUL");
     frontend::sync(&mut buffer);

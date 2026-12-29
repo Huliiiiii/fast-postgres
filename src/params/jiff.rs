@@ -1,10 +1,11 @@
 use super::{Timestamptz, TypeRepr};
+use crate::wire;
 
 #[inline]
 pub(super) fn decode_timestamptz(
     index: usize,
     raw: Option<&[u8]>,
-) -> Result<jiff::Timestamp, crate::DecodeError> {
+) -> Result<jiff::Timestamp, wire::DecodeError> {
     const PG_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
 
     if let Some(raw) = raw
@@ -15,7 +16,7 @@ pub(super) fn decode_timestamptz(
         return Ok(timestamp);
     }
 
-    crate::wire::decode_value(index, Timestamptz::PG_TYPE_REF, raw)
+    wire::decode_value(index, Timestamptz::PG_TYPE_REF, raw)
 }
 
 #[cfg(test)]
@@ -23,6 +24,7 @@ mod tests {
     use postgres_types::{FromSql, Type};
 
     use super::{Timestamptz, TypeRepr};
+    use crate::wire;
 
     #[test]
     fn timestamptz_matches_postgres_types_at_range_limits() {
@@ -33,7 +35,7 @@ mod tests {
         for micros in [i64::MIN, min - 1, min, -1, max, max + 1, i64::MAX] {
             let raw = micros.to_be_bytes();
             let expected = jiff::Timestamp::from_sql(&Type::TIMESTAMPTZ, &raw)
-                .map_err(|_| (crate::DecodeErrorKind::ValueDecode, Some(1)));
+                .map_err(|_| (wire::DecodeErrorKind::ValueDecode, Some(1)));
             let decoded = Timestamptz::decode(1, Some(&raw))
                 .map_err(|error| (error.kind(), error.column_index()));
             assert_eq!(decoded, expected, "{micros} µs");

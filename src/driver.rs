@@ -16,7 +16,7 @@ use futures_util::io::{AsyncRead, AsyncWrite};
 
 use crate::client::{NamedStatement, PrepareError, StatementHandle, TransactionError};
 use crate::error::{DispatchFailure, RequestError, SessionEnd};
-use crate::wire::{ColumnMeta, RowFrames};
+use crate::wire;
 
 pub(crate) use self::blocking::{BlockingDriver, retry_interrupted};
 use self::session::{Session, SessionStep, WriteAction};
@@ -29,12 +29,12 @@ const MAX_QUEUED: usize = 32;
 const READ_CHUNK_SIZE: usize = 8 * 1024;
 
 pub(crate) enum RowColumns {
-    Portal(Box<[ColumnMeta]>),
-    Prepared(Arc<[ColumnMeta]>),
+    Portal(Box<[wire::ColumnMeta]>),
+    Prepared(Arc<[wire::ColumnMeta]>),
 }
 
 impl std::ops::Deref for RowColumns {
-    type Target = [ColumnMeta];
+    type Target = [wire::ColumnMeta];
 
     fn deref(&self) -> &Self::Target {
         match self {
@@ -47,7 +47,7 @@ impl std::ops::Deref for RowColumns {
 pub(crate) enum RowStreamEvent {
     Columns(RowColumns),
     NoData,
-    Rows(RowFrames),
+    Rows(wire::RowFrames),
 }
 
 pub(crate) enum TransactionFinishRequest {
@@ -414,7 +414,7 @@ impl Drop for SessionDriver {
 /// Drives a PostgreSQL session until it ends.
 ///
 /// Dropping the driver closes the connection.
-#[must_use = "the driver must be polled to run the PostgreSQL session"]
+#[must_use = "dropping the driver closes the connection"]
 pub struct Driver(Pin<Box<dyn Future<Output = ()> + Send>>);
 
 impl Future for Driver {

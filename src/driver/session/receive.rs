@@ -2,12 +2,9 @@ use asyncband::mpsc;
 use bytes::{Buf, BytesMut};
 use postgres_protocol::message::backend::DATA_ROW_TAG;
 
-use crate::driver::{READ_CHUNK_SIZE, RowStreamEvent};
+use crate::driver;
 use crate::error::{ProtocolError, SessionEnd};
-use crate::wire::{
-    self, BackendDecodeError, BackendMessage, BatchBufferPool, HEADER_LEN, RowFrames,
-    TARGET_ROW_BATCH_BYTES,
-};
+use crate::wire;
 
 /// Maximum receive buffer capacity to retain for the next borrower.
 const MAX_IDLE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
@@ -16,8 +13,8 @@ const MAX_BUFFER_BYTES: usize = isize::MAX as usize;
 
 /// A row event waiting for a free slot in its query's channel.
 struct PendingRowDelivery {
-    row_events_tx: mpsc::BoundedSender<RowStreamEvent>,
-    event: RowStreamEvent,
+    row_events_tx: mpsc::BoundedSender<driver::RowStreamEvent>,
+    event: driver::RowStreamEvent,
 }
 
 /// The receiver for PostgreSQL backend messages.
@@ -27,7 +24,7 @@ pub(in crate::driver) struct BackendReceiver {
     backing_capacity: usize,
     /// A temporary store for a row event when the query's row channel is full.
     pending_delivery: Option<PendingRowDelivery>,
-    batch_pool: BatchBufferPool,
+    batch_pool: wire::BatchBufferPool,
 }
 
 impl BackendReceiver {
@@ -36,7 +33,7 @@ impl BackendReceiver {
             buffer: BytesMut::new(),
             backing_capacity: 0,
             pending_delivery: None,
-            batch_pool: BatchBufferPool::default(),
+            batch_pool: wire::BatchBufferPool::default(),
         }
     }
 
@@ -45,7 +42,9 @@ impl BackendReceiver {
     }
 
     /// Returns the sender for the pending row event.
-    pub(in crate::driver) fn delivery_target(&self) -> Option<mpsc::BoundedSender<RowStreamEvent>> {
+    pub(in crate::driver) fn delivery_target(
+        &self,
+    ) -> Option<mpsc::BoundedSender<driver::RowStreamEvent>> {
         self.pending_delivery
             .as_ref()
             .map(|item| item.row_events_tx.clone())
@@ -73,8 +72,8 @@ impl BackendReceiver {
         &self,
         tag: u8,
         length: usize,
-    ) -> Result<BackendMessage<'_>, BackendDecodeError> {
-        BackendMessage::decode(tag, &self.buffer[HEADER_LEN..length])
+    ) -> Result<wire::BackendMessage<'_>, wire::BackendDecodeError> {
+        wire::BackendMessage::decode(tag, &self.buffer[wire::HEADER_LEN..length])
     }
 
     pub(super) fn consume_frame(&mut self, length: usize) {
@@ -88,7 +87,7 @@ impl BackendReceiver {
         expected: &'static [u32],
     ) -> Result<Option<Vec<u32>>, ProtocolError> {
         let mismatch = {
-            let oids = wire::parse_parameter_oids(&self.buffer[HEADER_LEN..length])?;
+            let oids = wire::parse_parameter_oids(&self.buffer[wire::HEADER_LEN..length])?;
             if oids.clone().eq(expected.iter().copied()) {
                 None
             } else {
@@ -100,7 +99,7 @@ impl BackendReceiver {
     }
 
     pub(super) fn release_batch_buffers(&mut self) {
-        self.batch_pool = BatchBufferPool::default();
+        self.batch_pool = wire::BatchBufferPool::default();
     }
 
     /// Releases excess receive buffer capacity after a session reset.
@@ -138,14 +137,14 @@ impl BackendReceiver {
                 .try_reclaim(self.backing_capacity.max(bytes.len()));
         if !reclaimed && !self.buffer.try_reclaim(bytes.len()) {
             let mut capacity = needed
-                .max(HEADER_LEN)
+                .max(wire::HEADER_LEN)
                 .next_power_of_two()
                 .min(MAX_BUFFER_BYTES);
-            if needed > READ_CHUNK_SIZE
+            if needed > driver::READ_CHUNK_SIZE
                 && let Ok(Some((_, frame_bytes))) = wire::parse_frame_header(&self.buffer)
             {
                 // Allow up to one extra chunk of capacity because a socket read can cross the frame boundary.
-                let frame_with_read_ahead = frame_bytes + READ_CHUNK_SIZE;
+                let frame_with_read_ahead = frame_bytes + driver::READ_CHUNK_SIZE;
                 capacity = capacity.min(frame_with_read_ahead.max(needed));
             }
             debug_assert!(needed <= capacity);
@@ -161,7 +160,7 @@ impl BackendReceiver {
     /// Queues the pending event, or drops it if the row receiver closed while the driver waited.
     pub(super) fn complete_row_delivery(
         &mut self,
-        permit: Option<mpsc::Permit<'_, RowStreamEvent>>,
+        permit: Option<mpsc::Permit<'_, driver::RowStreamEvent>>,
     ) {
         let item = self
             .pending_delivery
@@ -175,8 +174,8 @@ impl BackendReceiver {
     /// Queues an event immediately if possible. Otherwise it occupies the pending delivery slot.
     pub(super) fn deliver_row_event(
         &mut self,
-        row_events_tx: &mpsc::BoundedSender<RowStreamEvent>,
-        event: RowStreamEvent,
+        row_events_tx: &mpsc::BoundedSender<driver::RowStreamEvent>,
+        event: driver::RowStreamEvent,
     ) {
         assert!(
             self.pending_delivery.is_none(),
@@ -209,15 +208,15 @@ impl BackendReceiver {
     /// If `row_events_tx` is `None`, it will skips the frames without building an event.
     pub(super) fn deliver_rows(
         &mut self,
-        row_events_tx: Option<&mpsc::BoundedSender<RowStreamEvent>>,
+        row_events_tx: Option<&mpsc::BoundedSender<driver::RowStreamEvent>>,
         first_frame_bytes: usize,
     ) {
         assert!(
-            (HEADER_LEN..=self.buffer.len()).contains(&first_frame_bytes),
+            (wire::HEADER_LEN..=self.buffer.len()).contains(&first_frame_bytes),
             "the first row frame length must include its header and fit in the receive buffer"
         );
         let mut batch_bytes = first_frame_bytes;
-        let batch_limit = self.buffer.len().min(TARGET_ROW_BATCH_BYTES);
+        let batch_limit = self.buffer.len().min(wire::TARGET_ROW_BATCH_BYTES);
         while batch_bytes < batch_limit && self.buffer[batch_bytes] == DATA_ROW_TAG {
             let Ok(Some((_, next_len))) = wire::parse_frame_header(&self.buffer[batch_bytes..])
             else {
@@ -235,13 +234,13 @@ impl BackendReceiver {
             return;
         };
         let frames = if batch_bytes >= self.backing_capacity.div_ceil(2) {
-            RowFrames::shared(self.buffer.split_to(batch_bytes).freeze())
+            wire::RowFrames::shared(self.buffer.split_to(batch_bytes).freeze())
         } else {
             let frames = self.batch_pool.copy_from_slice(&self.buffer[..batch_bytes]);
             self.buffer.advance(batch_bytes);
             frames
         };
-        self.deliver_row_event(row_events_tx, RowStreamEvent::Rows(frames));
+        self.deliver_row_event(row_events_tx, driver::RowStreamEvent::Rows(frames));
     }
 }
 
@@ -253,13 +252,13 @@ mod tests {
     fn releasing_large_receive_storage_preserves_an_incomplete_frame() {
         let mut backend_receiver = BackendReceiver::new();
         let row_length = 2 * MAX_IDLE_BUFFER_BYTES + 11;
-        let mut header = [0; HEADER_LEN];
+        let mut header = [0; wire::HEADER_LEN];
         header[0] = b'D';
         header[1..].copy_from_slice(&u32::try_from(row_length - 1).unwrap().to_be_bytes());
         backend_receiver.append(&header).unwrap();
 
-        let mut remaining = row_length - HEADER_LEN;
-        let mut chunk = [0; READ_CHUNK_SIZE];
+        let mut remaining = row_length - wire::HEADER_LEN;
+        let mut chunk = [0; driver::READ_CHUNK_SIZE];
         while remaining >= chunk.len() {
             backend_receiver.append(&chunk).unwrap();
             remaining -= chunk.len();
@@ -274,7 +273,7 @@ mod tests {
         let (tag, length) = backend_receiver.peek_complete_frame().unwrap().unwrap();
         assert!(matches!(
             backend_receiver.decode(tag, length).unwrap(),
-            BackendMessage::Ready(wire::TransactionStatus::Idle)
+            wire::BackendMessage::Ready(wire::TransactionStatus::Idle)
         ));
     }
 }

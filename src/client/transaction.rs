@@ -1,6 +1,6 @@
 use std::future::Future;
 
-use crate::driver::{RequestCommand, TransactionFinishRequest};
+use crate::driver;
 use crate::error::{ExecuteError, RequestError};
 use crate::params::ParameterTypes;
 
@@ -35,7 +35,9 @@ impl<'a> Transaction<'a> {
         let completion_recv = self
             .scope
             .send_transaction_request(|completion_tx| {
-                RequestCommand::Finish(TransactionFinishRequest::Commit(completion_tx))
+                driver::RequestCommand::Finish(driver::TransactionFinishRequest::Commit(
+                    completion_tx,
+                ))
             })
             .await
             .map_err(RequestError::from)?;
@@ -51,7 +53,9 @@ impl<'a> Transaction<'a> {
         let completion_recv = self
             .scope
             .send_transaction_request(|completion_tx| {
-                RequestCommand::Finish(TransactionFinishRequest::Rollback(completion_tx))
+                driver::RequestCommand::Finish(driver::TransactionFinishRequest::Rollback(
+                    completion_tx,
+                ))
             })
             .await?;
         let result = completion_recv

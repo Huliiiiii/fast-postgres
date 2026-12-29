@@ -8,14 +8,14 @@ use postgres_protocol::message::backend::{
 };
 
 use crate::client::{PrepareError, StatementHandle, TransactionError};
-use crate::driver::{LeaseReturnCallback, RowColumns, RowStreamEvent, TransactionFinishRequest};
+use crate::driver;
 use crate::error::{DatabaseError, DispatchFailure, ProtocolError, RequestError, SessionEnd};
-use crate::wire::{BackendMessage, CommandTag};
+use crate::wire;
 
 use super::prepare::{PrepareMessage, PrepareResponse};
 
 pub(super) enum TransactionFinishAction {
-    Requested(TransactionFinishRequest),
+    Requested(driver::TransactionFinishRequest),
     CleanupRollback,
 }
 
@@ -32,10 +32,10 @@ pub(super) enum InFlight {
     Query {
         /// A handle that keeps the named statement alive until the query finishes.
         named_statement: Option<StatementHandle>,
-        row_events_tx: Option<mpsc::BoundedSender<RowStreamEvent>>,
+        row_events_tx: Option<mpsc::BoundedSender<driver::RowStreamEvent>>,
         completion_tx: oneshot::Sender<Result<Option<u64>, RequestError>>,
         /// Deadline for draining the response after the caller stops waiting. On timeout, the driver closes the connection.
-        abandon_deadline: Option<Instant>,
+        drain_deadline: Option<Instant>,
     },
     Prepare {
         response: PrepareResponse,
@@ -53,11 +53,13 @@ pub(super) enum InFlight {
     /// Closes a named prepared statement after its last handle is dropped.
     Close,
     /// Runs `DISCARD ALL` before the pool lends the connection to another caller.
-    Reset { on_return: LeaseReturnCallback },
+    Reset {
+        on_return: driver::LeaseReturnCallback,
+    },
 }
 
 impl InFlight {
-    pub(super) fn active_row_sender(&self) -> Option<&mpsc::BoundedSender<RowStreamEvent>> {
+    pub(super) fn active_row_sender(&self) -> Option<&mpsc::BoundedSender<driver::RowStreamEvent>> {
         let Self::Query {
             row_events_tx: Some(row_events_tx),
             completion_tx,
@@ -104,10 +106,10 @@ impl InFlight {
 pub(super) struct Flight {
     pub(super) kind: InFlight,
     pub(super) error: Option<DatabaseError>,
-    pub(super) tag: Option<CommandTag>,
+    pub(super) tag: Option<wire::CommandTag>,
     pub(super) empty_query: bool,
     pub(super) rolled_back_and_released: bool,
-    pub(super) sent: bool,
+    pub(super) maybe_sent: bool,
 }
 
 impl Flight {
@@ -118,7 +120,7 @@ impl Flight {
             tag: None,
             empty_query: false,
             rolled_back_and_released: false,
-            sent: false,
+            maybe_sent: false,
         }
     }
 
@@ -131,22 +133,20 @@ impl Flight {
         )
     }
 
-    pub(super) fn query_abandon_deadline(&self) -> Option<Instant> {
+    pub(super) fn query_drain_deadline(&self) -> Option<Instant> {
         match &self.kind {
-            InFlight::Query {
-                abandon_deadline, ..
-            } => *abandon_deadline,
+            InFlight::Query { drain_deadline, .. } => *drain_deadline,
             _ => None,
         }
     }
 
     pub(super) fn handle_message(
         &mut self,
-        message: BackendMessage<'_>,
-    ) -> Result<Option<RowStreamEvent>, SessionEnd> {
+        message: wire::BackendMessage<'_>,
+    ) -> Result<Option<driver::RowStreamEvent>, SessionEnd> {
         match message {
-            BackendMessage::RowDescription(description) => {
-                let operation = self.sent.then(|| self.kind.operation());
+            wire::BackendMessage::RowDescription(description) => {
+                let operation = self.maybe_sent.then(|| self.kind.operation());
                 let decode_error = |source| SessionEnd::decode_message(operation, source);
                 match &mut self.kind {
                     InFlight::Prepare { response, .. } => {
@@ -156,19 +156,21 @@ impl Flight {
                     kind @ InFlight::Query { .. } => {
                         if kind.active_row_sender().is_some() {
                             let columns = description.collect_columns().map_err(decode_error)?;
-                            return Ok(Some(RowStreamEvent::Columns(RowColumns::Portal(columns))));
+                            return Ok(Some(driver::RowStreamEvent::Columns(
+                                driver::RowColumns::Portal(columns),
+                            )));
                         }
                         description.validate().map_err(decode_error)?;
                     }
                     kind => return Err(kind.unexpected_message("RowDescription")),
                 }
             }
-            BackendMessage::NoData => match &mut self.kind {
+            wire::BackendMessage::NoData => match &mut self.kind {
                 InFlight::Prepare { response, .. } => response.handle(PrepareMessage::NoData)?,
-                InFlight::Query { .. } => return Ok(Some(RowStreamEvent::NoData)),
+                InFlight::Query { .. } => return Ok(Some(driver::RowStreamEvent::NoData)),
                 kind => return Err(kind.unexpected_message("NoData")),
             },
-            BackendMessage::Complete(command_tag)
+            wire::BackendMessage::Complete(command_tag)
                 if matches!(
                     self.kind,
                     InFlight::Query { .. }
@@ -177,24 +179,24 @@ impl Flight {
                         | InFlight::Reset { .. }
                 ) =>
             {
-                self.rolled_back_and_released =
-                    self.tag == Some(CommandTag::Rollback) && command_tag == CommandTag::Release;
+                self.rolled_back_and_released = self.tag == Some(wire::CommandTag::Rollback)
+                    && command_tag == wire::CommandTag::Release;
                 self.tag = Some(command_tag);
             }
-            BackendMessage::EmptyQuery if matches!(self.kind, InFlight::Query { .. }) => {
+            wire::BackendMessage::EmptyQuery if matches!(self.kind, InFlight::Query { .. }) => {
                 self.empty_query = true;
             }
-            BackendMessage::Error { error, .. } => {
+            wire::BackendMessage::Error { error, .. } => {
                 self.error.get_or_insert(error);
             }
-            message @ BackendMessage::Other(PARSE_COMPLETE_TAG) => match &mut self.kind {
+            message @ wire::BackendMessage::Other(PARSE_COMPLETE_TAG) => match &mut self.kind {
                 InFlight::Prepare { response, .. } => {
                     response.handle(PrepareMessage::ParseComplete)?;
                 }
                 InFlight::Query { .. } => {}
                 kind => return Err(kind.unexpected_message(&message.name())),
             },
-            BackendMessage::Other(BIND_COMPLETE_TAG)
+            wire::BackendMessage::Other(BIND_COMPLETE_TAG)
                 if let InFlight::Query {
                     named_statement, ..
                 } = &self.kind =>
@@ -203,11 +205,12 @@ impl Flight {
                     && let Some(columns) = statement.prepared_columns()
                     && self.kind.active_row_sender().is_some()
                 {
-                    let columns = RowColumns::Prepared(Arc::clone(columns));
-                    return Ok(Some(RowStreamEvent::Columns(columns)));
+                    let columns = driver::RowColumns::Prepared(Arc::clone(columns));
+                    return Ok(Some(driver::RowStreamEvent::Columns(columns)));
                 }
             }
-            BackendMessage::Other(CLOSE_COMPLETE_TAG) if matches!(self.kind, InFlight::Close) => {}
+            wire::BackendMessage::Other(CLOSE_COMPLETE_TAG)
+                if matches!(self.kind, InFlight::Close) => {}
             message => return Err(self.kind.unexpected_message(&message.name())),
         }
         Ok(None)
@@ -240,12 +243,14 @@ impl Flight {
 
     pub(super) fn on_session_end(mut self, cause: &SessionEnd) {
         if let Some(result) = match self.tag {
-            Some(CommandTag::Commit) => Some(Ok(())),
-            Some(CommandTag::Rollback) => Some(Err(TransactionError::RolledBack)),
+            Some(wire::CommandTag::Commit) => Some(Ok(())),
+            Some(wire::CommandTag::Rollback) => Some(Err(TransactionError::RolledBack)),
             _ => None,
         } && let InFlight::FinishTransactionScope {
             action:
-                TransactionFinishAction::Requested(TransactionFinishRequest::Commit(completion_tx)),
+                TransactionFinishAction::Requested(driver::TransactionFinishRequest::Commit(
+                    completion_tx,
+                )),
             command: FinishCommand::Commit,
             ..
         } = self.kind
@@ -256,7 +261,7 @@ impl Flight {
 
         let error = if let Some(error) = self.error.take() {
             error.into()
-        } else if self.sent {
+        } else if self.maybe_sent {
             RequestError::outcome_unknown(cause.clone())
         } else {
             DispatchFailure::SessionEnded(cause.clone()).into()

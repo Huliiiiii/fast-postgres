@@ -4,10 +4,10 @@ use asyncband::mpsc;
 use bytes::Bytes;
 use futures_channel::oneshot;
 
-use crate::driver::{ControlMessage, DriverHandle, RESULT_QUEUE_CAPACITY, Request, RequestCommand};
+use crate::driver;
 use crate::error::{DispatchFailure, ExecuteError, RequestError, SessionEnd, SubmitError};
 use crate::params::{Encode, ParameterTypes};
-use crate::wire::{self, PortalDescription};
+use crate::wire;
 
 use super::{NamedStatement, PrepareError, Rows, Statement, StatementHandle, Transaction};
 
@@ -17,7 +17,7 @@ pub(super) enum QueryStatement<'a> {
 }
 
 impl QueryStatement<'_> {
-    fn validate(&self, handle: &DriverHandle, lease: u64) -> Result<(), SubmitError> {
+    fn validate(&self, handle: &driver::DriverHandle, lease: u64) -> Result<(), SubmitError> {
         if let Self::Prepared(statement) = self
             && !statement.belongs_to(handle, lease)
         {
@@ -26,19 +26,19 @@ impl QueryStatement<'_> {
         Ok(())
     }
 
-    fn portal_description(&self) -> PortalDescription {
+    fn portal_description(&self) -> wire::PortalDescription {
         match self {
             Self::Prepared(statement) if statement.prepared_columns().is_some() => {
-                PortalDescription::Omit
+                wire::PortalDescription::Omit
             }
-            _ => PortalDescription::Include,
+            _ => wire::PortalDescription::Include,
         }
     }
 
     fn encode<P: ParameterTypes>(
         &self,
         values: &P::Values<'_>,
-        description: PortalDescription,
+        description: wire::PortalDescription,
     ) -> Result<(Bytes, Option<StatementHandle>), SubmitError> {
         values.with_bindings(|params| match *self {
             Self::Text(sql) => {
@@ -80,13 +80,13 @@ impl From<Closed> for RequestError {
 /// Identifies the connection lease and transaction scope for an outgoing request.
 #[derive(Clone, Copy)]
 pub(super) struct RequestScope<'a> {
-    handle: &'a DriverHandle,
+    handle: &'a driver::DriverHandle,
     lease: u64,
     id: u64,
 }
 
 impl<'a> RequestScope<'a> {
-    pub(super) fn new(handle: &'a DriverHandle, lease: u64) -> Self {
+    pub(super) fn new(handle: &'a driver::DriverHandle, lease: u64) -> Self {
         Self {
             handle,
             lease,
@@ -95,16 +95,19 @@ impl<'a> RequestScope<'a> {
     }
 
     pub(super) fn abort(self) {
-        let _ = self.handle.control_tx.send(ControlMessage::AbortScope {
-            lease_generation: self.lease,
-            scope_id: self.id,
-        });
+        let _ = self
+            .handle
+            .control_tx
+            .send(driver::ControlMessage::AbortScope {
+                lease_generation: self.lease,
+                scope_id: self.id,
+            });
     }
 
     /// Reserve a slot in the request queue for a new request.
     pub(super) fn reserve_slot(
         self,
-    ) -> impl Future<Output = Result<mpsc::Permit<'a, Request>, Closed>> {
+    ) -> impl Future<Output = Result<mpsc::Permit<'a, driver::Request>, Closed>> {
         let handle = self.handle;
         async move {
             if handle.is_closed() {
@@ -128,8 +131,8 @@ impl<'a> RequestScope<'a> {
     /// Enqueues a request and returns its completion receiver.
     pub(super) fn enqueue<T, E>(
         self,
-        slot: mpsc::Permit<'a, Request>,
-        make_request: impl FnOnce(oneshot::Sender<Result<T, E>>) -> RequestCommand,
+        slot: mpsc::Permit<'a, driver::Request>,
+        make_request: impl FnOnce(oneshot::Sender<Result<T, E>>) -> driver::RequestCommand,
         bytes: Bytes,
     ) -> Result<oneshot::Receiver<Result<T, E>>, Closed> {
         // The driver can close while the caller encodes the request after reserving a slot.
@@ -137,7 +140,7 @@ impl<'a> RequestScope<'a> {
             return Err(Closed);
         }
         let (completion_tx, completion_rx) = oneshot::channel();
-        slot.send(Request {
+        slot.send(driver::Request {
             lease_generation: self.lease,
             scope_id: self.id,
             bytes,
@@ -150,7 +153,7 @@ impl<'a> RequestScope<'a> {
     /// Sends a transaction request to the driver and returns a receiver for its result.
     pub(super) async fn send_transaction_request<T, E>(
         &self,
-        make_request: impl FnOnce(oneshot::Sender<Result<T, E>>) -> RequestCommand,
+        make_request: impl FnOnce(oneshot::Sender<Result<T, E>>) -> driver::RequestCommand,
     ) -> Result<oneshot::Receiver<Result<T, E>>, Closed> {
         let slot = self.reserve_slot().await?;
         self.enqueue(slot, make_request, Bytes::new())
@@ -168,10 +171,10 @@ impl<'a> RequestScope<'a> {
             let (bytes, named_statement) =
                 query.encode::<P>(&values, query.portal_description())?;
 
-            let (row_events_tx, row_events_rx) = mpsc::bounded(RESULT_QUEUE_CAPACITY);
+            let (row_events_tx, row_events_rx) = mpsc::bounded(driver::RESULT_QUEUE_CAPACITY);
             let completion_recv = self.enqueue(
                 slot,
-                |completion_tx| RequestCommand::Query {
+                |completion_tx| driver::RequestCommand::Query {
                     named_statement,
                     row_events_tx: Some(row_events_tx),
                     completion_tx,
@@ -182,7 +185,7 @@ impl<'a> RequestScope<'a> {
         }
     }
 
-    fn send_execute<P: ParameterTypes>(
+    fn execute_statement<P: ParameterTypes>(
         self,
         query: QueryStatement<'_>,
         values: P::Values<'_>,
@@ -190,12 +193,13 @@ impl<'a> RequestScope<'a> {
         async move {
             query.validate(self.handle, self.lease)?;
             let slot = self.reserve_slot().await.map_err(SubmitError::from)?;
-            let (bytes, named_statement) = query.encode::<P>(&values, PortalDescription::Omit)?;
+            let (bytes, named_statement) =
+                query.encode::<P>(&values, wire::PortalDescription::Omit)?;
 
             let completion_recv = self
                 .enqueue(
                     slot,
-                    |completion_tx| RequestCommand::Query {
+                    |completion_tx| driver::RequestCommand::Query {
                         named_statement,
                         row_events_tx: None,
                         completion_tx,
@@ -215,7 +219,7 @@ impl<'a> RequestScope<'a> {
         sql: &str,
         values: P::Values<'_>,
     ) -> impl Future<Output = Result<Option<u64>, ExecuteError>> {
-        self.send_execute::<P>(QueryStatement::Text(sql), values)
+        self.execute_statement::<P>(QueryStatement::Text(sql), values)
     }
 
     pub(super) fn execute_prepared<P: ParameterTypes>(
@@ -223,7 +227,7 @@ impl<'a> RequestScope<'a> {
         statement: &Statement<P>,
         values: P::Values<'_>,
     ) -> impl Future<Output = Result<Option<u64>, ExecuteError>> {
-        self.send_execute::<P>(QueryStatement::Prepared(&statement.handle), values)
+        self.execute_statement::<P>(QueryStatement::Prepared(&statement.handle), values)
     }
 
     pub(super) fn prepare<P: ParameterTypes>(
@@ -237,7 +241,7 @@ impl<'a> RequestScope<'a> {
                 let bytes = wire::prepare(sql, statement.name(), P::OIDS)?;
                 self.enqueue(
                     slot,
-                    |completion_tx| RequestCommand::Prepare {
+                    |completion_tx| driver::RequestCommand::Prepare {
                         statement,
                         oids: P::OIDS,
                         completion_tx,
@@ -258,7 +262,7 @@ impl<'a> RequestScope<'a> {
             let id = self.handle.next_id();
             let transaction = Transaction::new(Self { id, ..self });
             let completion_recv = self
-                .send_transaction_request(|completion_tx| RequestCommand::Begin {
+                .send_transaction_request(|completion_tx| driver::RequestCommand::Begin {
                     id,
                     completion_tx,
                 })

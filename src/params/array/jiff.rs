@@ -6,6 +6,7 @@ use postgres_types::{IsNull, ToSql, Type};
 
 use super::{ArrayBody, ArrayType, LENGTH_FIELD_BYTES, decode_array_elements, write_array_header};
 use crate::params::{Date, Nullable, Time, Timestamp, Timestamptz, TypeRepr};
+use crate::wire;
 
 #[inline]
 fn encode_temporal_array<'a, T: ToSql + 'a>(
@@ -40,7 +41,7 @@ fn encode_temporal_array<'a, T: ToSql + 'a>(
 fn decode_nullable_temporal_array<T: ArrayType>(
     index: usize,
     raw: Option<&[u8]>,
-) -> Result<Vec<T::Output>, crate::DecodeError> {
+) -> Result<Vec<T::Output>, wire::DecodeError> {
     // In benchmarks, postgres-types decoded dates and timestamps faster when every element was `Some`.
     let body = ArrayBody::parse(raw, T::OID.get()).filter(|body| body.has_nulls);
     decode_array_elements::<T>(index, raw, body)

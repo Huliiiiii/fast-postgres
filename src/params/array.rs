@@ -1,3 +1,4 @@
+use crate::wire;
 use std::error::Error;
 use std::mem::MaybeUninit;
 use std::num::NonZeroU32;
@@ -24,7 +25,7 @@ pub trait ArrayType: TypeRepr + Sized {
     fn decode_array(
         index: usize,
         raw: Option<&[u8]>,
-    ) -> Result<Vec<Self::Output>, crate::DecodeError> {
+    ) -> Result<Vec<Self::Output>, wire::DecodeError> {
         let body = ArrayBody::parse(raw, Self::OID.get());
         decode_array_elements::<Self>(index, raw, body)
     }
@@ -125,12 +126,12 @@ fn decode_array_elements<T: ArrayType>(
     index: usize,
     raw: Option<&[u8]>,
     body: Option<ArrayBody<'_>>,
-) -> Result<Vec<T::Output>, crate::DecodeError> {
+) -> Result<Vec<T::Output>, wire::DecodeError> {
     let Some(ArrayBody {
         count, mut bytes, ..
     }) = body
     else {
-        return crate::wire::decode_value(index, &T::ARRAY_TYPE, raw);
+        return wire::decode_value(index, &T::ARRAY_TYPE, raw);
     };
 
     let mut values = Vec::with_capacity(count);
@@ -156,7 +157,7 @@ fn decode_array_elements<T: ArrayType>(
         Ok(values)
     } else {
         drop(values);
-        crate::wire::decode_value(index, &T::ARRAY_TYPE, raw)
+        wire::decode_value(index, &T::ARRAY_TYPE, raw)
     }
 }
 
@@ -373,11 +374,11 @@ macro_rules! primitive_array_types {
                 fn decode_array(
                     index: usize,
                     raw: Option<&[u8]>,
-                ) -> Result<Vec<Self::Output>, crate::DecodeError> {
+                ) -> Result<Vec<Self::Output>, wire::DecodeError> {
                     type Value = <$marker as TypeRepr>::Output;
                     const RECORD_LEN: usize = array_record_len::<Value>();
 
-                    let generic = || crate::wire::decode_value(index, &Self::ARRAY_TYPE, raw);
+                    let generic = || wire::decode_value(index, &Self::ARRAY_TYPE, raw);
                     let records = ArrayBody::parse(raw, Self::OID.get())
                         .and_then(ArrayBody::dense_records::<RECORD_LEN>);
                     let Some(records) = records else {
@@ -416,10 +417,10 @@ macro_rules! primitive_array_types {
                 fn decode_array(
                     index: usize,
                     raw: Option<&[u8]>,
-                ) -> Result<Vec<Self::Output>, crate::DecodeError> {
+                ) -> Result<Vec<Self::Output>, wire::DecodeError> {
                     match decode_nullable_array(raw, <Self as TypeRepr>::OID.get(), $decode) {
                         Some(values) => Ok(values),
-                        None => crate::wire::decode_value(index, &Self::ARRAY_TYPE, raw),
+                        None => wire::decode_value(index, &Self::ARRAY_TYPE, raw),
                     }
                 }
             }
@@ -558,7 +559,7 @@ macro_rules! array_types {
                     fn decode_array(
                         index: usize,
                         raw: Option<&[u8]>,
-                    ) -> Result<Vec<Self::Output>, crate::DecodeError> {
+                    ) -> Result<Vec<Self::Output>, wire::DecodeError> {
                         $decoder::<Self>(index, raw)
                     }
                 )?

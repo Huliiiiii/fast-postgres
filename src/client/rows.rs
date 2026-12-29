@@ -8,10 +8,13 @@ use asyncband::mpsc;
 use futures_channel::oneshot;
 use futures_util::Stream;
 
-use crate::driver::{RowColumns, RowStreamEvent};
+use crate::RowTypes;
+use crate::driver;
 use crate::error::{ProtocolError, RequestError, SubmitError};
-use crate::wire::{ColumnMeta, Row, RowFrames, check_compatibility};
-use crate::{DecodeError, RowTypes};
+use crate::wire;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueryError {
@@ -24,23 +27,23 @@ pub enum QueryError {
     InvalidRow(#[source] ProtocolError),
     /// Decoding the result columns or a row failed.
     #[error(transparent)]
-    Decode(DecodeError),
+    Decode(wire::DecodeError),
     /// The request failed and its result columns were incompatible with the typed decoder.
     #[error("{request} ({columns})")]
     RequestWithColumnError {
         #[source]
         request: RequestError,
-        columns: DecodeError,
+        columns: wire::DecodeError,
     },
 }
 
 enum RowStream {
     Reading {
-        row_events_rx: mpsc::BoundedReceiver<RowStreamEvent>,
-        batch: Option<RowFrames>,
+        row_events_rx: mpsc::BoundedReceiver<driver::RowStreamEvent>,
+        batch: Option<wire::RowFrames>,
     },
     Drained,
-    IncompatibleColumns(DecodeError),
+    IncompatibleColumns(wire::DecodeError),
     Failed,
 }
 
@@ -54,19 +57,19 @@ pub trait RowDecoder {
 
     const OIDS: &'static [u32];
 
-    fn decode(&mut self, row: Row<'_>) -> Result<Self::Output, DecodeError>;
+    fn decode(&mut self, row: wire::Row<'_>) -> Result<Self::Output, wire::DecodeError>;
 }
 
 impl<T, F> RowDecoder for F
 where
-    F: FnMut(Row<'_>) -> Result<T, DecodeError>,
+    F: FnMut(wire::Row<'_>) -> Result<T, wire::DecodeError>,
 {
     type Output = T;
 
     const OIDS: &'static [u32] = &[];
 
     #[inline]
-    fn decode(&mut self, row: Row<'_>) -> Result<T, DecodeError> {
+    fn decode(&mut self, row: wire::Row<'_>) -> Result<T, wire::DecodeError> {
         self(row)
     }
 }
@@ -79,7 +82,7 @@ impl<R: RowTypes> RowDecoder for TypedDecoder<R> {
     const OIDS: &'static [u32] = R::OIDS;
 
     #[inline]
-    fn decode(&mut self, row: Row<'_>) -> Result<R::Values, DecodeError> {
+    fn decode(&mut self, row: wire::Row<'_>) -> Result<R::Values, wire::DecodeError> {
         R::decode(row)
     }
 }
@@ -91,8 +94,8 @@ pub struct Rows<'a, D> {
     scope: PhantomData<&'a ()>,
     stream: RowStream,
     completion: Completion,
-    columns: Option<RowColumns>,
-    values: Vec<Option<Range<usize>>>,
+    columns: Option<driver::RowColumns>,
+    value_ranges: Vec<Option<Range<usize>>>,
     decoder: D,
 }
 
@@ -101,7 +104,7 @@ pub type TypedRows<'a, R> = Rows<'a, TypedDecoder<R>>;
 
 impl<'a, D> Rows<'a, D> {
     pub(super) fn new(
-        row_events_rx: mpsc::BoundedReceiver<RowStreamEvent>,
+        row_events_rx: mpsc::BoundedReceiver<driver::RowStreamEvent>,
         completion_recv: oneshot::Receiver<Result<Option<u64>, RequestError>>,
         decoder: D,
     ) -> Self {
@@ -113,7 +116,7 @@ impl<'a, D> Rows<'a, D> {
             },
             completion: Completion::Pending(completion_recv),
             columns: None,
-            values: Vec::new(),
+            value_ranges: Vec::new(),
             decoder,
         }
     }
@@ -166,9 +169,9 @@ impl<D: RowDecoder> Rows<'_, D> {
                 break;
             };
             let columns = match event {
-                RowStreamEvent::Columns(columns) => Some(columns),
-                RowStreamEvent::NoData => None,
-                RowStreamEvent::Rows(incoming) => {
+                driver::RowStreamEvent::Columns(columns) => Some(columns),
+                driver::RowStreamEvent::NoData => None,
+                driver::RowStreamEvent::Rows(incoming) => {
                     *batch = Some(incoming);
                     return Poll::Ready(Ok(()));
                 }
@@ -176,7 +179,7 @@ impl<D: RowDecoder> Rows<'_, D> {
 
             if !D::OIDS.is_empty()
                 && let Err(error) =
-                    check_compatibility(columns.as_deref().unwrap_or_default(), D::OIDS)
+                    wire::check_compatibility(columns.as_deref().unwrap_or_default(), D::OIDS)
             {
                 self.stream = RowStream::IncompatibleColumns(error);
                 break;
@@ -234,7 +237,7 @@ impl<D: RowDecoder> Rows<'_, D> {
                 rows.push(decode_next(
                     &mut frames,
                     columns,
-                    &mut self.values,
+                    &mut self.value_ranges,
                     &mut self.decoder,
                 )?);
             }
@@ -261,7 +264,7 @@ impl<D: RowDecoder> Stream for Rows<'_, D> {
         let result = decode_next(
             frames,
             this.columns.as_deref(),
-            &mut this.values,
+            &mut this.value_ranges,
             &mut this.decoder,
         );
         if result.is_err() {
@@ -275,14 +278,15 @@ impl<D: RowDecoder> Stream for Rows<'_, D> {
 
 #[inline]
 fn decode_next<D: RowDecoder>(
-    frames: &mut RowFrames,
-    columns: Option<&[ColumnMeta]>,
-    values: &mut Vec<Option<Range<usize>>>,
+    frames: &mut wire::RowFrames,
+    columns: Option<&[wire::ColumnMeta]>,
+    value_ranges: &mut Vec<Option<Range<usize>>>,
     decoder: &mut D,
 ) -> Result<D::Output, QueryError> {
     let columns = columns.ok_or_else(|| {
         QueryError::InvalidRow(ProtocolError::new("DataRow without RowDescription"))
     })?;
-    let row = Row::new(columns, frames.next_row(), values).map_err(QueryError::InvalidRow)?;
+    let row =
+        wire::Row::new(columns, frames.next_row(), value_ranges).map_err(QueryError::InvalidRow)?;
     decoder.decode(row).map_err(QueryError::Decode)
 }
