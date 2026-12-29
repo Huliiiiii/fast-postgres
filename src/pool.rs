@@ -114,26 +114,29 @@ impl Pool {
     ///
     /// Reuses an idle connection if one is available and open,
     /// otherwise establishes a new connection.
-    pub async fn acquire(&self) -> Result<Lease, ConnectError> {
-        let permit = Arc::clone(&self.inner.available).acquire_owned(1).await;
+    pub fn acquire(&self) -> impl Future<Output = Result<Lease, ConnectError>> {
+        let inner = &self.inner;
+        async move {
+            let permit = Arc::clone(&inner.available).acquire_owned(1).await;
 
-        let idle_connection = {
-            let mut idle = self.inner.idle.lock().expect("pool idle list poisoned");
-            loop {
-                match idle.pop() {
-                    Some(client) if client.is_closed() => {}
-                    connection => break connection,
+            let idle_connection = {
+                let mut idle = inner.idle.lock().expect("pool idle list poisoned");
+                loop {
+                    match idle.pop() {
+                        Some(client) if client.is_closed() => {}
+                        connection => break connection,
+                    }
                 }
-            }
-        };
-        let client = match idle_connection {
-            Some(client) => client,
-            None => (self.inner.connect)().await?,
-        };
+            };
+            let client = match idle_connection {
+                Some(client) => client,
+                None => (inner.connect)().await?,
+            };
 
-        Ok(Lease {
-            checked_out: Some(PoolConnection { client, permit }),
-            pool: Arc::downgrade(&self.inner),
-        })
+            Ok(Lease {
+                checked_out: Some(PoolConnection { client, permit }),
+                pool: Arc::downgrade(inner),
+            })
+        }
     }
 }

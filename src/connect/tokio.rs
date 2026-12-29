@@ -1,3 +1,5 @@
+use std::future::Future;
+
 use futures_util::TryFutureExt;
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -36,31 +38,30 @@ impl Config {
     ///     config.connect_tokio().await
     /// }
     /// ```
-    pub async fn connect_tokio(&self) -> Result<Client, ConnectError> {
-        let startup = self.startup.startup()?;
-        let stream = match &self.endpoint {
-            Endpoint::Tcp { host, port, tls } => {
-                open_tcp(
-                    TcpStream::connect((host.as_str(), *port))
-                        .map_ok(TokioAsyncReadCompatExt::compat),
-                    |stream| stream.get_ref().set_nodelay(true),
-                    tls.as_ref(),
-                )
-                .await?
-            }
-            #[cfg(unix)]
-            Endpoint::Unix { directory, port } => {
-                let path = unix_socket_path(directory, *port);
-                open_unix(UnixStream::connect(path).map_ok(TokioAsyncReadCompatExt::compat)).await?
-            }
-        };
-        let (client, driver) = start_on(
-            stream,
-            |deadline| sleep_until(Instant::from_std(deadline)),
-            || Ok(startup),
-        )
-        .await?;
-        drop(tokio::spawn(driver));
-        Ok(client)
+    pub fn connect_tokio(&self) -> impl Future<Output = Result<Client, ConnectError>> {
+        let timer = |deadline| sleep_until(Instant::from_std(deadline));
+        async move {
+            let startup = self.startup.startup()?;
+            let stream = match &self.endpoint {
+                Endpoint::Tcp { host, port, tls } => {
+                    open_tcp(
+                        TcpStream::connect((host.as_str(), *port))
+                            .map_ok(TokioAsyncReadCompatExt::compat),
+                        |stream| stream.get_ref().set_nodelay(true),
+                        tls.as_ref(),
+                    )
+                    .await?
+                }
+                #[cfg(unix)]
+                Endpoint::Unix { directory, port } => {
+                    let path = unix_socket_path(directory, *port);
+                    open_unix(UnixStream::connect(path).map_ok(TokioAsyncReadCompatExt::compat))
+                        .await?
+                }
+            };
+            let (client, driver) = start_on(stream, timer, || Ok(startup)).await?;
+            drop(tokio::spawn(driver));
+            Ok(client)
+        }
     }
 }

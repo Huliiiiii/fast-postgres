@@ -1,3 +1,5 @@
+use std::future::Future;
+
 use futures_util::FutureExt;
 use smol::net::TcpStream;
 #[cfg(unix)]
@@ -68,30 +70,28 @@ impl Config {
     ///     Ok(smol::block_on(config.connect_smol())?)
     /// }
     /// ```
-    pub async fn connect_smol(&self) -> Result<Client, ConnectError> {
-        let startup = self.startup.startup()?;
-        let stream = match &self.endpoint {
-            Endpoint::Tcp { host, port, tls } => {
-                open_tcp(
-                    TcpStream::connect((host.as_str(), *port)),
-                    |stream| stream.set_nodelay(true),
-                    tls.as_ref(),
-                )
-                .await?
-            }
-            #[cfg(unix)]
-            Endpoint::Unix { directory, port } => {
-                let path = unix_socket_path(directory, *port);
-                open_unix(UnixStream::connect(path)).await?
-            }
-        };
-        let (client, driver) = start_on(
-            stream,
-            |deadline| smol::Timer::at(deadline).map(|_| ()),
-            || Ok(startup),
-        )
-        .await?;
-        smol::spawn(driver).detach();
-        Ok(client)
+    pub fn connect_smol(&self) -> impl Future<Output = Result<Client, ConnectError>> {
+        let timer = |deadline| smol::Timer::at(deadline).map(|_| ());
+        async move {
+            let startup = self.startup.startup()?;
+            let stream = match &self.endpoint {
+                Endpoint::Tcp { host, port, tls } => {
+                    open_tcp(
+                        TcpStream::connect((host.as_str(), *port)),
+                        |stream| stream.set_nodelay(true),
+                        tls.as_ref(),
+                    )
+                    .await?
+                }
+                #[cfg(unix)]
+                Endpoint::Unix { directory, port } => {
+                    let path = unix_socket_path(directory, *port);
+                    open_unix(UnixStream::connect(path)).await?
+                }
+            };
+            let (client, driver) = start_on(stream, timer, || Ok(startup)).await?;
+            smol::spawn(driver).detach();
+            Ok(client)
+        }
     }
 }
