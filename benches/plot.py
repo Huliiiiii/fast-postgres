@@ -18,8 +18,10 @@ import numpy as np
 
 matplotlib.use("Agg")
 from matplotlib import pyplot as plt
+from matplotlib.font_manager import FontProperties
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+from matplotlib.textpath import TextToPath
 from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, NullFormatter
 
 BENCHES = Path(__file__).resolve().parent
@@ -33,7 +35,7 @@ DRIVER_LABELS = {
     "xitca-postgres": "xitca-postgres",
     "tokio-postgres": "tokio-postgres",
     "diesel-async": "diesel-async",
-    "sqlx": "SQLx (Tokio)",
+    "sqlx": "SQLx",
     "fast-postgres-blocking": "fast-postgres",
     "zero-postgres-sync": "zero-postgres",
     "xitca-postgres-sync": "xitca-postgres",
@@ -167,14 +169,31 @@ def cost_metrics(plot):
         (plot.cpu_us, "Total CPU (µs/query)", "CPU (µs)", ",.2f"),
         (plot.instructions, "Instructions/query", "Instructions", ",.0f"),
         (plot.allocations, "Rust allocations/query", "Allocations", ",.2f"),
-        (plot.requested_bytes, "Requested bytes/query", "Bytes requested", ",.2f"),
+        (plot.requested_bytes, "Requested bytes/query", "Bytes requested", "bytes"),
     ]
 
 
-def format_cost(value, number_format):
+def cost_parts(value, number_format):
     if value is None:
-        return "N/A"
-    return "<0.01" if 0 < value < 0.01 else format(value, number_format)
+        return "N/A", ""
+    if number_format in ("bytes", "instructions"):
+        if number_format == "bytes":
+            base, units = 1024, ("B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB")
+        else:
+            base, units = 1000, ("", "k", "M", "G", "T", "P", "E")
+        for unit in units:
+            if value < base:
+                break
+            value /= base
+        amount = "<0.01" if 0 < value < 0.01 else f"{value:.2f}".rstrip("0").rstrip(".")
+        return amount, unit
+    amount = "<0.01" if 0 < value < 0.01 else format(value, number_format)
+    return amount, ""
+
+
+def format_cost(value, number_format):
+    amount, unit = cost_parts(value, number_format)
+    return f"{amount} {unit}" if number_format == "bytes" and unit else amount + unit
 
 
 def draw_bars(panel, drivers, values, label, number_format, user_cpu_us=None):
@@ -192,6 +211,8 @@ def draw_bars(panel, drivers, values, label, number_format, user_cpu_us=None):
         panel.xaxis.set_major_formatter("{x:,.0f}" if maximum >= 5 else "{x:g}")
     else:
         panel.set_xticks([0])
+    if number_format in ("bytes", "instructions"):
+        panel.xaxis.set_major_formatter(FuncFormatter(lambda x, _: format_cost(x, number_format)))
 
     if user_cpu_us:
         kernel_fill = {"alpha": 0.22, "linewidth": 0}
@@ -202,6 +223,15 @@ def draw_bars(panel, drivers, values, label, number_format, user_cpu_us=None):
                      loc="lower right", bbox_to_anchor=(1.04, 1), ncols=2, frameon=False, fontsize=9,
                      borderaxespad=1, borderpad=0, handlelength=1.6, handletextpad=0.5, columnspacing=1)
 
+    labels = [cost_parts(values.get(driver), number_format) for driver in drivers]
+    font = FontProperties(size=10)
+    metrics = TextToPath()
+
+    def width(text):
+        return metrics.get_text_width_height_descent(text, font, ismath=False)[0]
+
+    amount_right = 10 + max(width(amount) for amount, _ in labels)
+    unit_right = amount_right + 3 + max(width(unit) for _, unit in labels)
     for i, driver in enumerate(drivers):
         value = values.get(driver)
         color = DRIVER_COLORS[driver]
@@ -213,8 +243,12 @@ def draw_bars(panel, drivers, values, label, number_format, user_cpu_us=None):
                 panel.plot([user, value], [i, i], color=color, **kernel_line)
         elif value is not None:
             panel.barh(i, value, height=0.54, facecolor=color)
-        text = format_cost(value, number_format)
-        panel.text(1.04, i, text, fontsize=10, va="center", transform=panel.get_yaxis_transform())
+        amount, unit = labels[i]
+        for text, right in ((amount, amount_right), (unit, unit_right)):
+            if text:
+                panel.annotate(text, (1, i), xycoords=panel.get_yaxis_transform(),
+                               xytext=(right, 0), textcoords="offset points",
+                               fontproperties=font, ha="right", va="center")
 
 
 def plot_costs(plot, path):
@@ -224,6 +258,8 @@ def plot_costs(plot, path):
     figure.suptitle(plot.title, x=0.02, ha="left", fontsize=14, fontweight="bold")
     for panel, (values, label, _, fmt) in zip(panels.flat, cost_metrics(plot), strict=True):
         user_cpu_us = plot.user_cpu_us if values is plot.cpu_us else None
+        if values is plot.instructions:
+            fmt = "instructions"
         draw_bars(panel, plot.drivers, values, label, fmt, user_cpu_us)
     figure.savefig(path, dpi=150, metadata={
         "Description": "Average client costs per query.",
@@ -356,17 +392,20 @@ def results_table(plot):
     costs = cost_metrics(plot)
     headers = ["Driver", "P50 (µs)", "P95 (µs)"]
     headers.extend(label for _, _, label, _ in costs)
-    baselines = [min(column) for column in zip(*plot.percentiles.values(), strict=True)]
-    rows = []
-    for driver in plot.drivers:
-        row = [DRIVER_LABELS[driver]]
-        for value, baseline in zip(plot.percentiles[driver], baselines, strict=True):
-            cell = "<0.01" if 0 < value < 10 else f"{value / 1000:,.2f}"
-            if baseline:
+    columns = [
+        ({driver: p50 / 1000 for driver, (p50, _) in plot.percentiles.items()}, ",.2f"),
+        ({driver: p95 / 1000 for driver, (_, p95) in plot.percentiles.items()}, ",.2f"),
+    ]
+    columns.extend((values, fmt) for values, _, _, fmt in costs)
+    rows = [[DRIVER_LABELS[driver]] for driver in plot.drivers]
+    for values, fmt in columns:
+        baseline = min((v for v in values.values() if v is not None), default=None)
+        for driver, row in zip(plot.drivers, rows, strict=True):
+            value = values.get(driver)
+            cell = format_cost(value, fmt)
+            if value is not None and baseline:
                 cell += f" ({value / baseline:.1%})"
-            row.append(f"**{cell}**" if value == baseline else cell)
-        row.extend(format_cost(values.get(driver), fmt) for values, _, _, fmt in costs)
-        rows.append(row)
+            row.append(f"**{cell}**" if value is not None and value == baseline else cell)
 
     widths = [max(map(len, column)) for column in zip(headers, *rows, strict=True)]
     separator = ["-" * widths[0]]
