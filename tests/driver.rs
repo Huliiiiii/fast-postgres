@@ -1030,6 +1030,54 @@ fn cancelled_begin_rolls_back_before_the_connection_resumes_queries() {
 }
 
 #[test]
+fn an_unpolled_commit_keeps_the_transaction_open_until_dropped() {
+    run_with_drivers(async |driver_tx| {
+        let (address, listener) = listener();
+        let (commit_created_tx, commit_created_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+
+        let client = async {
+            let mut client = connect(address, &driver_tx).await.unwrap();
+            let tx = client.transaction().await.unwrap();
+            let commit = tx.commit();
+            commit_created_tx.send(()).unwrap();
+            cancel_rx.await.unwrap();
+            drop(commit);
+
+            assert_eq!(
+                client
+                    .execute::<()>("UPDATE items SET value = 1", ())
+                    .await
+                    .unwrap(),
+                Some(1)
+            );
+        };
+
+        let server = async {
+            let mut peer = Peer::accept(&listener).await;
+            peer.simple(b"BEGIN").await;
+            peer.command(b"BEGIN\0", b"T").await;
+            commit_created_rx.await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(100), peer.0.peek(&mut [0]))
+                    .await
+                    .is_none(),
+                "the transaction ended before the commit future was polled or dropped"
+            );
+
+            cancel_tx.send(()).unwrap();
+            peer.simple(b"ROLLBACK").await;
+            peer.command(b"ROLLBACK\0", b"I").await;
+            peer.execute(b"UPDATE items SET value = 1", b"UPDATE 1\0")
+                .await;
+        };
+
+        futures_util::join!(client, server);
+    })
+    .expect("dropping the unpolled commit must roll back before the next query");
+}
+
+#[test]
 fn parent_commit_is_sent_after_savepoint_creation_fails() {
     run_with_drivers(async |driver_tx| {
         let (address, listener) = listener();

@@ -1,5 +1,8 @@
 use std::future::Future;
 
+use bytes::Bytes;
+use futures_channel::oneshot;
+
 use crate::driver;
 use crate::error::{ExecuteError, RequestError};
 use crate::params::ParameterTypes;
@@ -31,38 +34,39 @@ impl<'a> Transaction<'a> {
     }
 
     /// Commits this transaction or releases this savepoint.
-    pub async fn commit(mut self) -> Result<(), TransactionError> {
-        let completion_recv = self
-            .scope
-            .send_transaction_request(|completion_tx| {
-                driver::RequestCommand::Finish(driver::TransactionFinishRequest::Commit(
-                    completion_tx,
-                ))
-            })
-            .await
-            .map_err(RequestError::from)?;
-        let result = completion_recv
-            .await
-            .unwrap_or_else(|error| Err(RequestError::completion_lost(error).into()));
-        self.active = false;
-        result
+    pub fn commit(self) -> impl Future<Output = Result<(), TransactionError>> {
+        self.finish(driver::TransactionFinishRequest::Commit)
     }
 
     /// Rolls back this transaction or savepoint and waits for cleanup.
-    pub async fn rollback(mut self) -> Result<(), RequestError> {
-        let completion_recv = self
-            .scope
-            .send_transaction_request(|completion_tx| {
-                driver::RequestCommand::Finish(driver::TransactionFinishRequest::Rollback(
-                    completion_tx,
-                ))
-            })
-            .await?;
-        let result = completion_recv
-            .await
-            .unwrap_or_else(|error| Err(RequestError::completion_lost(error)));
-        self.active = false;
-        result
+    pub fn rollback(self) -> impl Future<Output = Result<(), RequestError>> {
+        self.finish(driver::TransactionFinishRequest::Rollback)
+    }
+
+    fn finish<E: From<RequestError>>(
+        self,
+        request: impl FnOnce(oneshot::Sender<Result<(), E>>) -> driver::TransactionFinishRequest,
+    ) -> impl Future<Output = Result<(), E>> {
+        async move {
+            let mut transaction = self;
+            let slot = transaction
+                .scope
+                .reserve_slot()
+                .await
+                .map_err(RequestError::from)?;
+            let completion_rx = transaction
+                .scope
+                .enqueue(
+                    slot,
+                    |completion_tx| driver::RequestCommand::Finish(request(completion_tx)),
+                    Bytes::new(),
+                )
+                .map_err(RequestError::from)?;
+
+            let response = completion_rx.await;
+            transaction.active = false;
+            response.unwrap_or_else(|error| Err(RequestError::completion_lost(error).into()))
+        }
     }
 
     /// Opens a savepoint in this transaction.

@@ -150,15 +150,6 @@ impl<'a> RequestScope<'a> {
         Ok(completion_rx)
     }
 
-    /// Sends a transaction request to the driver and returns a receiver for its result.
-    pub(super) async fn send_transaction_request<T, E>(
-        &self,
-        make_request: impl FnOnce(oneshot::Sender<Result<T, E>>) -> driver::RequestCommand,
-    ) -> Result<oneshot::Receiver<Result<T, E>>, Closed> {
-        let slot = self.reserve_slot().await?;
-        self.enqueue(slot, make_request, Bytes::new())
-    }
-
     pub(super) fn query<P: ParameterTypes, F>(
         self,
         query: QueryStatement<'_>,
@@ -261,12 +252,12 @@ impl<'a> RequestScope<'a> {
         async move {
             let id = self.handle.next_id();
             let transaction = Transaction::new(Self { id, ..self });
-            let completion_recv = self
-                .send_transaction_request(|completion_tx| driver::RequestCommand::Begin {
-                    id,
-                    completion_tx,
-                })
-                .await?;
+            let slot = self.reserve_slot().await?;
+            let completion_recv = self.enqueue(
+                slot,
+                |completion_tx| driver::RequestCommand::Begin { id, completion_tx },
+                Bytes::new(),
+            )?;
             completion_recv
                 .await
                 .unwrap_or_else(|error| Err(RequestError::completion_lost(error)))?;
