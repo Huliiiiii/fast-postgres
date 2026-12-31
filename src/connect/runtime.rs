@@ -57,17 +57,17 @@ pub(super) fn open_tcp<S: Transport + 'static>(
     async move {
         let tls = if let Some(tls) = tls {
             let server_name = ServerName::try_from(tls.server_name.clone())
-                .map_err(|source| ConnectError::with_source("invalid TLS server name", source))?;
+                .map_err(ConnectError::context("invalid TLS server name"))?;
             Some((server_name, tls))
         } else {
             None
         };
-        let stream = connect.await.map_err(|source| {
-            ConnectError::with_source("failed to open a TCP connection", source)
-        })?;
-        set_nodelay(&stream).map_err(|source| {
-            ConnectError::with_source("failed to set TCP_NODELAY on the socket", source)
-        })?;
+        let stream = connect
+            .await
+            .map_err(ConnectError::context("failed to open a TCP connection"))?;
+        set_nodelay(&stream).map_err(ConnectError::context(
+            "failed to set TCP_NODELAY on the socket",
+        ))?;
         let transport = if let Some((server_name, tls)) = tls {
             negotiate_tls(stream, server_name, tls.config.clone())
                 .map_ok(|stream| Box::new(stream) as Box<dyn Transport>)
@@ -87,9 +87,9 @@ pub(super) fn open_unix<S: Transport + 'static>(
     connect.map(|result| {
         result
             .map(|stream| Box::new(stream) as Box<dyn Transport>)
-            .map_err(|source| {
-                ConnectError::with_source("failed to connect to the Unix socket", source)
-            })
+            .map_err(ConnectError::context(
+                "failed to connect to the Unix socket",
+            ))
     })
 }
 

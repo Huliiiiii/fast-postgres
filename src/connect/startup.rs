@@ -78,12 +78,9 @@ impl<'a> StartupServerMessage<'a> {
     pub(super) fn parse(tag: u8, body: &'a [u8]) -> Result<Self, ConnectError> {
         let message = match tag {
             AUTHENTICATION_TAG => {
-                let message = AuthMessage::parse(body).map_err(|source| {
-                    ConnectError::with_source(
-                        "failed to decode a PostgreSQL authentication message",
-                        source,
-                    )
-                })?;
+                let message = AuthMessage::parse(body).map_err(ConnectError::context(
+                    "failed to decode a PostgreSQL authentication message",
+                ))?;
                 Self::Authentication(message)
             }
             ERROR_RESPONSE_TAG => {
@@ -136,7 +133,7 @@ impl<'a> Startup<'a> {
             ],
             &mut bytes,
         )
-        .map_err(|source| ConnectError::with_source("failed to encode StartupMessage", source))?;
+        .map_err(ConnectError::context("failed to encode StartupMessage"))?;
 
         Ok(StartupAction::Write {
             bytes,
@@ -149,7 +146,7 @@ impl<'a> Startup<'a> {
         let mut bytes = BytesMut::new();
 
         frontend::sasl_initial_response(sasl::SCRAM_SHA_256, scram.message(), &mut bytes).map_err(
-            |source| ConnectError::with_source("failed to encode SASLInitialResponse", source),
+            ConnectError::context("failed to encode SASLInitialResponse"),
         )?;
 
         Ok(StartupAction::Write {
@@ -176,15 +173,13 @@ impl<'a> Startup<'a> {
                 return Ok(StartupAction::Read(Self::AwaitingReadyForQuery));
             }
             AuthMessage::CleartextPassword => {
-                frontend::password_message(password()?, &mut bytes).map_err(|source| {
-                    ConnectError::with_source("failed to encode PasswordMessage", source)
-                })?;
+                frontend::password_message(password()?, &mut bytes)
+                    .map_err(ConnectError::context("failed to encode PasswordMessage"))?;
             }
             AuthMessage::Md5Password(salt) => {
                 let hash = md5_hash(user.as_bytes(), password()?, salt);
-                frontend::password_message(hash.as_bytes(), &mut bytes).map_err(|source| {
-                    ConnectError::with_source("failed to encode PasswordMessage", source)
-                })?;
+                frontend::password_message(hash.as_bytes(), &mut bytes)
+                    .map_err(ConnectError::context("failed to encode PasswordMessage"))?;
             }
             AuthMessage::Sasl {
                 offers_scram_sha256,
@@ -217,13 +212,13 @@ impl<'a> Startup<'a> {
         mut scram: ScramSha256,
         challenge: &[u8],
     ) -> Result<StartupAction<'a>, ConnectError> {
-        scram.update(challenge).map_err(|source| {
-            ConnectError::with_source("failed to process the server's SCRAM challenge", source)
-        })?;
+        scram.update(challenge).map_err(ConnectError::context(
+            "failed to process the server's SCRAM challenge",
+        ))?;
 
         let mut bytes = BytesMut::new();
         frontend::sasl_response(scram.message(), &mut bytes)
-            .map_err(|source| ConnectError::with_source("failed to encode SASLResponse", source))?;
+            .map_err(ConnectError::context("failed to encode SASLResponse"))?;
 
         Ok(StartupAction::Write {
             bytes,
@@ -235,9 +230,9 @@ impl<'a> Startup<'a> {
         mut scram: ScramSha256,
         verifier: &[u8],
     ) -> Result<StartupAction<'a>, ConnectError> {
-        scram.finish(verifier).map_err(|source| {
-            ConnectError::with_source("failed to process the server's final SCRAM message", source)
-        })?;
+        scram.finish(verifier).map_err(ConnectError::context(
+            "failed to process the server's final SCRAM message",
+        ))?;
         Ok(StartupAction::Read(Self::AwaitingAuthenticationOk))
     }
 

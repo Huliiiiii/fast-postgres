@@ -37,9 +37,12 @@ where
         }
 
         let mut response = [0];
-        stream.read_exact(&mut response).await.map_err(|source| {
-            ConnectError::with_source("failed to read the SSLRequest response", source)
-        })?;
+        stream
+            .read_exact(&mut response)
+            .await
+            .map_err(ConnectError::context(
+                "failed to read the SSLRequest response",
+            ))?;
         match response {
             [b'S'] => {}
             [b'N'] => {
@@ -51,7 +54,7 @@ where
         }
         Ok(TlsConnector::from(config)
             .connect(server_name, stream)
-            .map_err(|source| ConnectError::with_source("PostgreSQL TLS handshake failed", source)))
+            .map_err(ConnectError::context("PostgreSQL TLS handshake failed")))
     }
     .try_flatten()
 }

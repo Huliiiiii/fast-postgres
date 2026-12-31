@@ -15,7 +15,6 @@ use std::io;
 use std::io::{Read, Write};
 use std::time::Instant;
 
-use futures_util::FutureExt;
 use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use postgres_protocol::message::backend::PARAMETER_STATUS_TAG;
 
@@ -40,8 +39,9 @@ pub struct ConnectError {
 
 impl ConnectError {
     /// Returns the server error, including its SQLSTATE, if PostgreSQL rejected the connection.
+    #[must_use]
     pub fn as_database_error(&self) -> Option<&DatabaseError> {
-        self.source.as_deref()?.downcast_ref()
+        self.source()?.downcast_ref()
     }
 
     fn new(context: impl Into<Cow<'static, str>>) -> Self {
@@ -49,6 +49,10 @@ impl ConnectError {
             context: context.into(),
             source: None,
         }
+    }
+
+    fn context<E: Error + Send + Sync + 'static>(context: &'static str) -> impl FnOnce(E) -> Self {
+        move |source| Self::with_source(context, source)
     }
 
     fn with_source(context: &'static str, source: impl Error + Send + Sync + 'static) -> Self {
@@ -103,13 +107,12 @@ fn write_connection_message(
     write_context: &'static str,
     flush_context: &'static str,
 ) -> impl Future<Output = Result<(), ConnectError>> {
+    let write_error = ConnectError::context(write_context);
+    let flush_error = ConnectError::context(flush_context);
     async move {
-        match stream.write_all(bytes).await {
-            Ok(()) => (flush_context, stream.flush().await),
-            Err(source) => (write_context, Err(source)),
-        }
+        stream.write_all(bytes).await.map_err(write_error)?;
+        stream.flush().await.map_err(flush_error)
     }
-    .map(|(context, result)| result.map_err(|source| ConnectError::with_source(context, source)))
 }
 
 fn parse_startup_header(header: &[u8; wire::HEADER_LEN]) -> Result<(u8, usize), ConnectError> {
@@ -147,14 +150,14 @@ fn read_startup_frame(
         stream
             .read_exact(&mut header)
             .await
-            .map_err(|source| ConnectError::with_source(READ_STARTUP_HEADER, source))?;
+            .map_err(ConnectError::context(READ_STARTUP_HEADER))?;
         let (tag, body_len) = parse_startup_header(&header)?;
         let mut body = Vec::new();
         while let Some(chunk) = next_startup_body_chunk(&mut body, body_len) {
             stream
                 .read_exact(chunk)
                 .await
-                .map_err(|source| ConnectError::with_source(READ_STARTUP_BODY, source))?;
+                .map_err(ConnectError::context(READ_STARTUP_BODY))?;
         }
         Ok((tag, body))
     }
@@ -209,9 +212,9 @@ fn start_blocking_on<S: Read + Write>(
             StartupAction::Write { bytes, startup } => {
                 stream
                     .write_all(&bytes)
-                    .map_err(|source| ConnectError::with_source(WRITE_STARTUP, source))?;
+                    .map_err(ConnectError::context(WRITE_STARTUP))?;
                 driver::retry_interrupted(|| stream.flush())
-                    .map_err(|source| ConnectError::with_source(FLUSH_STARTUP, source))?;
+                    .map_err(ConnectError::context(FLUSH_STARTUP))?;
                 startup
             }
             StartupAction::Read(startup) => startup,
@@ -220,13 +223,13 @@ fn start_blocking_on<S: Read + Write>(
         let mut header = [0; wire::HEADER_LEN];
         stream
             .read_exact(&mut header)
-            .map_err(|source| ConnectError::with_source(READ_STARTUP_HEADER, source))?;
+            .map_err(ConnectError::context(READ_STARTUP_HEADER))?;
         let (tag, body_len) = parse_startup_header(&header)?;
         let mut body = Vec::new();
         while let Some(chunk) = next_startup_body_chunk(&mut body, body_len) {
             stream
                 .read_exact(chunk)
-                .map_err(|source| ConnectError::with_source(READ_STARTUP_BODY, source))?;
+                .map_err(ConnectError::context(READ_STARTUP_BODY))?;
         }
         action = receive_startup_frame(startup, tag, &body)?;
     }
