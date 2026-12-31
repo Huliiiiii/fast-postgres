@@ -1,0 +1,18 @@
+---
+source: src/tests.rs
+expression: "prettyplease::unparse(&syn::parse2(actual).unwrap())"
+---
+impl<T> ::fast_postgres::DecodeRow for User<T>
+where
+    (T, String): ::fast_postgres::RowTypes<Values = (T, String)>,
+{
+    type Columns = (T, String);
+    type Output = Self;
+    #[inline]
+    fn from_values(values: (T, String)) -> Self {
+        Self {
+            id: values.0,
+            name: values.1,
+        }
+    }
+}

@@ -18,6 +18,8 @@ pub use client::{
 pub use connect::{Config, Endpoint, Tls};
 pub use connect::{ConnectError, StartupConfig};
 pub use driver::Driver;
+#[cfg(feature = "derive")]
+pub use fast_postgres_derive::DecodeRow;
 pub use pool::{Lease, Pool};
 pub use postgres_types;
 pub use row_types::{DecodeRow, RowTypes};

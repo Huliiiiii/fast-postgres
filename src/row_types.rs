@@ -74,6 +74,8 @@ rust_column_types! {
 }
 
 /// Builds a value from a row's decoded columns.
+///
+/// With the `derive` feature, you can derive this trait for structs.
 pub trait DecodeRow {
     /// The columns to decode, in query order.
     type Columns: RowTypes;

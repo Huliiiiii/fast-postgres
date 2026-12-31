@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 default = ["simd-utf8"]
+derive = ["dep:fast-postgres-derive"]
 jiff = ["dep:jiff", "postgres-types/with-jiff-1"]
 simd-utf8 = ["dep:simdutf8"]
 smol = ["dep:futures-rustls", "dep:rustls", "dep:smol"]
@@ -13,6 +14,7 @@ tokio = ["dep:futures-rustls", "dep:rustls", "dep:tokio", "dep:tokio-util"]
 [dependencies]
 asyncband = { version = "0.8", features = ["mpsc", "semaphore"] }
 bytes = "1"
+fast-postgres-derive = { version = "0.1.0", path = "derive", optional = true }
 # TODO: Switch request completion back to asyncband when its receiver-disconnection API is released.
 # Then remeasure waker registrations and request performance through the driver.
 # https://github.com/apache/asyncband/pull/491
