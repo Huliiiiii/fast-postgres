@@ -7,9 +7,12 @@ mod startup;
 mod tls;
 #[cfg(feature = "tokio")]
 mod tokio;
+#[cfg(async_runtime)]
+mod url;
 
 use std::borrow::Cow;
 use std::error::Error;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::io::{Read, Write};
@@ -34,15 +37,52 @@ use self::startup::{ScramBinding, Startup, StartupAction, StartupServerMessage};
 pub use self::tls::Tls;
 
 /// A failure during connection setup.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[error("{context}")]
 pub struct ConnectError {
     context: Cow<'static, str>,
+    diagnostics: Option<Box<str>>,
     #[source]
     source: Option<Box<dyn Error + Send + Sync>>,
 }
 
+impl fmt::Debug for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            let mut debug = f.debug_struct("ConnectError");
+            debug.field("context", &self.context);
+            if let Some(diagnostics) = &self.diagnostics {
+                debug.field("diagnostics", diagnostics);
+            }
+            return debug.field("source", &self.source).finish();
+        }
+
+        if let Some(diagnostics) = &self.diagnostics {
+            return f.write_str(diagnostics);
+        }
+
+        f.write_str(&self.context)?;
+        self.write_causes(f, 2)
+    }
+}
+
 impl ConnectError {
+    fn write_causes(&self, out: &mut impl fmt::Write, mut indent: usize) -> fmt::Result {
+        let mut cause = self.source();
+        while let Some(source) = cause {
+            let message = source.downcast_ref::<DatabaseError>().map_or_else(
+                || source.to_string(),
+                |db| format!("{} (SQLSTATE {})", db.message(), db.code()),
+            );
+            for line in message.lines() {
+                write!(out, "\n{:indent$}{line}", "")?;
+            }
+            indent += 2;
+            cause = source.source();
+        }
+        Ok(())
+    }
+
     /// Returns the server error, including its SQLSTATE, if PostgreSQL rejected the connection.
     #[must_use]
     pub fn as_database_error(&self) -> Option<&DatabaseError> {
@@ -52,6 +92,7 @@ impl ConnectError {
     fn new(context: impl Into<Cow<'static, str>>) -> Self {
         Self {
             context: context.into(),
+            diagnostics: None,
             source: None,
         }
     }
@@ -60,9 +101,13 @@ impl ConnectError {
         move |source| Self::with_source(context, source)
     }
 
-    fn with_source(context: &'static str, source: impl Error + Send + Sync + 'static) -> Self {
+    fn with_source(
+        context: impl Into<Cow<'static, str>>,
+        source: impl Error + Send + Sync + 'static,
+    ) -> Self {
         Self {
             context: context.into(),
+            diagnostics: None,
             source: Some(Box::new(source)),
         }
     }
@@ -212,7 +257,7 @@ fn start_blocking_on<S: Read + Write>(
     }
 }
 
-/// The database and credentials for a PostgreSQL session.
+/// Credentials and settings for starting a PostgreSQL session.
 ///
 /// Connections request and require a UTF-8 client encoding.
 /// If PostgreSQL reports a change to another client encoding during use, the driver will close the connection.
@@ -224,6 +269,8 @@ pub struct StartupConfig {
     pub database: String,
     /// The password to use if PostgreSQL requests password authentication.
     pub password: Option<String>,
+    /// The application name to send to PostgreSQL at startup.
+    pub application_name: Option<String>,
 }
 
 impl StartupConfig {
@@ -289,6 +336,7 @@ impl StartupConfig {
     ///             user: "postgres".into(),
     ///             database: "postgres".into(),
     ///             password: None,
+    ///             application_name: None,
     ///         };
     ///         let (_client, driver) = startup
     ///             .connect_on(transport, |deadline| async move {

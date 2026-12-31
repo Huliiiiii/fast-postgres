@@ -18,6 +18,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let user = env::var("PGUSER").unwrap_or_else(|_| "postgres".into());
     let database = env::var("PGDATABASE").unwrap_or_else(|_| "postgres".into());
     let config = Config {
+        connect_timeout: None,
         endpoint: Endpoint::Tcp {
             host,
             port: port.parse()?,
@@ -27,6 +28,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             user,
             database,
             password: env::var("PGPASSWORD").ok(),
+            application_name: None,
         },
     };
     let client = config.connect_smol().await?;

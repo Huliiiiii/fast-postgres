@@ -312,7 +312,9 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-util",
+ "iri-string",
  "itoa",
+ "percent-encoding",
  "postgres-protocol",
  "postgres-types",
  "simdutf8",
@@ -437,6 +439,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "iri-string"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f7aaee25b861acf3a662fdff34bd5b4201879152de94aed27b31a24ac3d647f"
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -475,6 +483,12 @@ name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
+
+[[package]]
+name = "percent-encoding"
+version = "2.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"

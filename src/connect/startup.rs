@@ -162,7 +162,11 @@ impl<'a> Startup<'a> {
             ("database", config.database.as_str()),
             ("client_encoding", "UTF8"),
         ];
-        frontend::startup_message(parameters, &mut bytes)
+        let application_name = config
+            .application_name
+            .as_deref()
+            .map(|name| ("application_name", name));
+        frontend::startup_message(parameters.into_iter().chain(application_name), &mut bytes)
             .map_err(ConnectError::context("failed to encode StartupMessage"))?;
 
         Ok(StartupAction::Write {

@@ -25,6 +25,7 @@ fn startup_config(database: &Database) -> StartupConfig {
         user: database.user.clone(),
         database: database.name.clone(),
         password: database.password.clone(),
+        application_name: None,
     }
 }
 

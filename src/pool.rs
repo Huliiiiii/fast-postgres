@@ -7,8 +7,6 @@ use asyncband::semaphore::{OwnedSemaphorePermit, Semaphore};
 use futures_util::future::BoxFuture;
 
 use crate::client::{Client, Transaction};
-#[cfg(feature = "smol")]
-use crate::connect::Config;
 use crate::connect::ConnectError;
 use crate::error::RequestError;
 
@@ -77,6 +75,7 @@ impl Drop for Lease {
 }
 
 /// A bounded pool of PostgreSQL connections.
+#[must_use]
 pub struct Pool {
     inner: Arc<PoolInner>,
 }
@@ -99,15 +98,6 @@ impl Pool {
                 available: Arc::new(Semaphore::new(max_connections.get())),
             }),
         }
-    }
-
-    /// Creates an empty pool with the given connection limit.
-    #[cfg(feature = "smol")]
-    pub fn new(config: Config, max_connections: NonZeroUsize) -> Self {
-        Self::with_connector(max_connections, move || {
-            let config = config.clone();
-            async move { config.connect_smol().await }
-        })
     }
 
     /// Acquires a connection from the pool, waiting for an available slot if needed.

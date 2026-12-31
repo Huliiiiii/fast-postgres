@@ -8,8 +8,8 @@ use futures_rustls::TlsConnector;
 use futures_util::io::AsyncReadExt;
 use futures_util::{FutureExt, TryFutureExt};
 use postgres_protocol::message::frontend;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection};
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
 use super::{ChannelBinding, ConnectError, ScramBinding, Transport, write_connection_message};
 
@@ -48,6 +48,49 @@ pub struct Tls {
 }
 
 impl Tls {
+    pub(super) fn from_options(
+        host: &str,
+        root_cert: Option<&str>,
+        channel_binding: ChannelBinding,
+    ) -> Result<Self, ConnectError> {
+        let server_name = ServerName::try_from(host)
+            .map_err(ConnectError::context("invalid TLS server name"))?
+            .to_owned();
+
+        let roots = if let Some(path) = root_cert {
+            let certificates = CertificateDer::pem_file_iter(path)
+                .map_err(ConnectError::context("failed to open sslrootcert"))?;
+            let mut roots = RootCertStore::empty();
+            for certificate in certificates {
+                let certificate =
+                    certificate.map_err(ConnectError::context("failed to read sslrootcert"))?;
+                roots.add(certificate).map_err(ConnectError::context(
+                    "invalid root certificate in sslrootcert",
+                ))?;
+            }
+            if roots.is_empty() {
+                return Err(ConnectError::new(
+                    "sslrootcert contains no PEM certificates",
+                ));
+            }
+            roots
+        } else {
+            RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+        };
+
+        let config =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(ConnectError::context("failed to configure TLS"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        Ok(Self {
+            server_name,
+            config: Arc::new(config),
+            channel_binding,
+        })
+    }
+
     pub(super) fn connect<S: Transport + 'static>(
         &self,
         mut stream: S,

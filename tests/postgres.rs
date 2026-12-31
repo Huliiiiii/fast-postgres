@@ -10,10 +10,12 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use bytes::BytesMut;
+#[cfg(feature = "tls")]
+use fast_postgres::Config;
 use fast_postgres::error::{DispatchFailure, ExecuteError, RequestError, SubmitError};
 use fast_postgres::params::{Array, Bytea, Int4, Nullable, ParameterType, Text};
 use fast_postgres::postgres_types::{Format, IsNull};
-use fast_postgres::{DecodeErrorKind, Pool, PrepareError, QueryError, TransactionError, blocking};
+use fast_postgres::{DecodeErrorKind, PrepareError, QueryError, TransactionError, blocking};
 use futures_util::TryStreamExt;
 use smol::future::or;
 use smol::{Timer, block_on};
@@ -74,6 +76,37 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
                 ["fixture_scram"]
             );
         }
+        Ok(())
+    })
+}
+
+#[cfg(feature = "tls")]
+#[test]
+#[ignore = "requires a PostgreSQL fixture with TLS and SCRAM"]
+fn required_channel_binding_accepts_scram_plus_and_rejects_trust()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let port = fixture_port();
+        let ca = std::env::var("FAST_POSTGRES_TEST_CA_PEM")?;
+        let url = |credentials: &str| {
+            Config::from_url(&format!(
+                "postgres://{credentials}@127.0.0.1:{port}/fixture_db?sslrootcert={ca}&channel_binding=require"
+            ))
+        };
+        let client = url("fixture_scram:fixture-password")?
+            .connect_smol()
+            .await?;
+        let rows = client
+            .query("SELECT $1::varchar", ("Grace",))
+            .decode_as::<(String,)>()
+            .collect_all()
+            .await?;
+        assert_eq!(rows, [(String::from("Grace"),)]);
+
+        let Err(error) = url("fixture_user")?.connect_smol().await else {
+            panic!("trust authentication bypassed required channel binding");
+        };
+        assert!(std::error::Error::source(&error).is_none());
         Ok(())
     })
 }
@@ -577,7 +610,9 @@ fn concurrent_inserts_preserve_results_and_transaction_semantics()
 #[ignore = "requires a PostgreSQL fixture"]
 fn pool_return_cleans_session_before_reuse() -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
-        let pool = Pool::new(config(), NonZeroUsize::MIN);
+        let mut config = config();
+        config.startup.application_name = Some("pool-test".into());
+        let pool = config.pool_smol(NonZeroUsize::MIN);
         let lease = pool.acquire().await?;
         let pids = lease
             .query("SELECT pg_backend_pid()", ())
@@ -611,7 +646,7 @@ fn pool_return_cleans_session_before_reuse() -> Result<(), Box<dyn std::error::E
             .await?;
         let (reused_pid, application_name, clean) = &rows[0];
         assert_eq!(*reused_pid, pid);
-        assert_ne!(application_name, "dirty");
+        assert_eq!(application_name, "pool-test");
         assert_eq!(*clean, [true; 3]);
         assert!(matches!(
             lease.execute_prepared(&statement, ()).await,
@@ -628,7 +663,7 @@ fn a_latin1_database_uses_utf8_and_the_pool_replaces_a_session_that_switches_enc
     block_on(async {
         let mut config = config();
         config.startup.database = "fixture_latin1".into();
-        let pool = Pool::new(config, NonZeroUsize::MIN);
+        let pool = config.pool_smol(NonZeroUsize::MIN);
         let lease = pool.acquire().await?;
         let rows = lease
             .query(

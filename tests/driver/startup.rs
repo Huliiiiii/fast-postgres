@@ -34,6 +34,32 @@ fn a_startup_encoding_failure_preserves_the_encoding_cause() {
     assert_eq!(cause.kind(), io::ErrorKind::InvalidInput);
 }
 
+#[cfg(feature = "smol")]
+#[test]
+fn startup_times_out_if_the_server_never_sends_ready_for_query() {
+    let (address, listener) = listener();
+    let mut config = fast_postgres::Config::from_url(&format!(
+        "postgres://user@{address}/database?sslmode=disable"
+    ))
+    .unwrap();
+    let limit = std::time::Duration::from_millis(100);
+    config.connect_timeout = Some(limit);
+
+    block_on(timeout(DEADLINE, async {
+        let server = async {
+            let mut peer = Peer::accept_startup(&listener).await;
+            peer.authentication_ok().await;
+            peer.expect_closed().await;
+        };
+        let started = std::time::Instant::now();
+        let (result, ()) = futures_util::join!(config.connect_smol(), server);
+        let error = result.err().expect("the server never sent ReadyForQuery");
+        assert!(started.elapsed() >= limit);
+        assert!(error.source().is_none());
+    }))
+    .expect("startup did not time out");
+}
+
 #[test]
 fn startup_preserves_the_read_error_when_the_peer_closes_the_connection() {
     run_with_drivers(async |driver_tx| {

@@ -5,6 +5,7 @@ pub fn startup_config() -> StartupConfig {
         user: "fixture_user".into(),
         database: "fixture_db".into(),
         password: None,
+        application_name: None,
     }
 }
 

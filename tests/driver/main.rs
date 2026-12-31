@@ -74,6 +74,7 @@ fn startup_config() -> StartupConfig {
         user: "user".into(),
         database: "database".into(),
         password: None,
+        application_name: None,
     }
 }
 

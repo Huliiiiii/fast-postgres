@@ -23,6 +23,7 @@ fn tls_config(port: u16, channel_binding: ChannelBinding) -> Config {
         .with_root_certificates(roots)
         .with_no_client_auth();
     Config {
+        connect_timeout: None,
         endpoint: Endpoint::Tcp {
             host: "127.0.0.1".into(),
             port,
