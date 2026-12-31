@@ -19,7 +19,7 @@ use fast_postgres::postgres_types::Type;
 use fast_postgres::{Client, ConnectError, Driver, StartupConfig};
 use futures_executor::block_on;
 use futures_util::future::{Either, select};
-use futures_util::io::{AsyncReadExt, AsyncWriteExt};
+use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures_util::stream::{StreamExt, unfold};
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -107,9 +107,9 @@ fn int4_row(value: i32) -> [u8; 10] {
     body
 }
 
-struct Peer(Async<TcpStream>);
+struct Peer<S = Async<TcpStream>>(S);
 
-impl Peer {
+impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
     async fn read_body(&mut self) -> Vec<u8> {
         let mut length = [0; 4];
         self.0.read_exact(&mut length).await.unwrap();
@@ -129,6 +129,24 @@ impl Peer {
         self.0.write_all(&frame).await.unwrap();
     }
 
+    async fn sasl_initial_response(&mut self, mechanism: &str) -> String {
+        let response = self.read(b'p').await;
+        let mut fields = response.splitn(2, |&byte| byte == 0);
+        assert_eq!(fields.next().unwrap(), mechanism.as_bytes());
+        let (length, message) = fields.next().unwrap().split_first_chunk::<4>().unwrap();
+        assert_eq!(u32::from_be_bytes(*length) as usize, message.len());
+        str::from_utf8(message).unwrap().to_owned()
+    }
+
+    async fn read(&mut self, expected_tag: u8) -> Vec<u8> {
+        let mut tag = [0];
+        self.0.read_exact(&mut tag).await.unwrap();
+        assert_eq!(char::from(tag[0]), char::from(expected_tag));
+        self.read_body().await
+    }
+}
+
+impl Peer {
     async fn accept_startup(listener: &Async<TcpListener>) -> Self {
         let (socket, _) = listener.accept().await.unwrap();
         socket.get_ref().set_nodelay(true).unwrap();
@@ -152,13 +170,6 @@ impl Peer {
         peer.send(b'S', b"client_encoding\0UTF8\0").await;
         peer.send(b'Z', b"I").await;
         peer
-    }
-
-    async fn read(&mut self, expected_tag: u8) -> Vec<u8> {
-        let mut tag = [0];
-        self.0.read_exact(&mut tag).await.unwrap();
-        assert_eq!(char::from(tag[0]), char::from(expected_tag));
-        self.read_body().await
     }
 
     async fn expect_closed(&mut self) {

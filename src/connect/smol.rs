@@ -10,7 +10,7 @@ use crate::client::Client;
 use super::runtime::{Endpoint, open_tcp};
 #[cfg(unix)]
 use super::runtime::{open_unix, unix_socket_path};
-use super::{Config, ConnectError, start_on};
+use super::{Config, ConnectError};
 
 impl Config {
     /// Returns a connected PostgreSQL client and runs its driver in the background on smol.
@@ -37,8 +37,7 @@ impl Config {
     pub fn connect_smol(&self) -> impl Future<Output = Result<Client, ConnectError>> {
         let timer = |deadline| smol::Timer::at(deadline).map(|_| ());
         async move {
-            let startup = self.startup.startup()?;
-            let stream = match &self.endpoint {
+            let (stream, binding) = match &self.endpoint {
                 Endpoint::Tcp { host, port, tls } => {
                     open_tcp(
                         TcpStream::connect((host.as_str(), *port)),
@@ -50,10 +49,10 @@ impl Config {
                 #[cfg(unix)]
                 Endpoint::Unix { directory, port } => {
                     let path = unix_socket_path(directory, *port);
-                    open_unix(UnixStream::connect(path)).await?
+                    (open_unix(UnixStream::connect(path)).await?, None)
                 }
             };
-            let (client, driver) = start_on(stream, timer, || Ok(startup)).await?;
+            let (client, driver) = self.startup.start_on(stream, binding, timer).await?;
             smol::spawn(driver).detach();
             Ok(client)
         }

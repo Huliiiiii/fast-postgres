@@ -15,6 +15,7 @@ use std::io;
 use std::io::{Read, Write};
 use std::time::Instant;
 
+use futures_util::TryFutureExt;
 use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use postgres_protocol::message::backend::PARAMETER_STATUS_TAG;
 
@@ -24,9 +25,11 @@ use crate::driver;
 use crate::error::{DatabaseError, ProtocolError};
 use crate::wire;
 
+#[cfg(all(async_runtime, feature = "tls"))]
+pub use self::runtime::ChannelBinding;
 #[cfg(async_runtime)]
 pub use self::runtime::{Config, Endpoint};
-use self::startup::{Startup, StartupAction, StartupServerMessage};
+use self::startup::{ScramBinding, Startup, StartupAction, StartupServerMessage};
 #[cfg(all(async_runtime, feature = "tls"))]
 pub use self::tls::Tls;
 
@@ -177,34 +180,6 @@ fn receive_startup_frame<'a>(
     startup.receive(StartupServerMessage::parse(tag, body)?)
 }
 
-fn start_on<'a, F>(
-    mut stream: impl Transport + 'static,
-    timer: impl Fn(Instant) -> F + Send + 'static,
-    startup: impl FnOnce() -> Result<StartupAction<'a>, ConnectError>,
-) -> impl Future<Output = Result<(Client, driver::Driver), ConnectError>>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    async move {
-        let mut action = startup()?;
-        loop {
-            let (startup, bytes) = match action {
-                StartupAction::Write { bytes, startup } => (startup, Some(bytes)),
-                StartupAction::Read(startup) => (startup, None),
-                StartupAction::Ready => break,
-            };
-            if let Some(bytes) = bytes {
-                write_connection_message(&mut stream, &bytes, WRITE_STARTUP, FLUSH_STARTUP).await?;
-            }
-            let (tag, body) = read_startup_frame(&mut stream).await?;
-            action = receive_startup_frame(startup, tag, &body)?;
-        }
-
-        let (handle, lease_generation, driver) = driver::attach(stream, timer);
-        Ok((Client::new(handle, lease_generation), driver))
-    }
-}
-
 fn start_blocking_on<S: Read + Write>(
     mut stream: S,
     mut action: StartupAction<'_>,
@@ -252,8 +227,37 @@ pub struct StartupConfig {
 }
 
 impl StartupConfig {
-    fn startup(&self) -> Result<StartupAction<'_>, ConnectError> {
-        Startup::start(&self.user, &self.database, self.password.as_deref())
+    fn start_on<F>(
+        &self,
+        mut stream: impl Transport + 'static,
+        binding: Option<ScramBinding>,
+        timer: impl Fn(Instant) -> F + Send + 'static,
+    ) -> impl Future<Output = Result<(Client, driver::Driver), ConnectError>>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        async move {
+            let mut action = Startup::start(self, binding)?;
+            loop {
+                let (startup, bytes) = match action {
+                    StartupAction::Write { bytes, startup } => (startup, Some(bytes)),
+                    StartupAction::Read(startup) => (startup, None),
+                    StartupAction::Ready => break,
+                };
+                if let Some(bytes) = bytes {
+                    write_connection_message(&mut stream, &bytes, WRITE_STARTUP, FLUSH_STARTUP)
+                        .await?;
+                }
+                let (tag, body) = read_startup_frame(&mut stream).await?;
+                action = receive_startup_frame(startup, tag, &body)?;
+            }
+
+            Ok(stream)
+        }
+        .map_ok(move |stream| {
+            let (handle, lease_generation, driver) = driver::attach(stream, timer);
+            (Client::new(handle, lease_generation), driver)
+        })
     }
 
     /// Starts a PostgreSQL session over a connected blocking transport.
@@ -261,7 +265,7 @@ impl StartupConfig {
         &self,
         transport: S,
     ) -> Result<blocking::Client<S>, ConnectError> {
-        start_blocking_on(transport, self.startup()?)
+        start_blocking_on(transport, Startup::start(self, None)?)
     }
 
     /// Starts a PostgreSQL session over a connected asynchronous transport.
@@ -305,6 +309,6 @@ impl StartupConfig {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        start_on(transport, timer, || self.startup())
+        self.start_on(transport, None, timer)
     }
 }

@@ -15,7 +15,7 @@ pub use client::{
     TransactionError, TypedQuery, TypedRows,
 };
 #[cfg(all(async_runtime, feature = "tls"))]
-pub use connect::Tls;
+pub use connect::{ChannelBinding, Tls};
 #[cfg(async_runtime)]
 pub use connect::{Config, Endpoint};
 pub use connect::{ConnectError, StartupConfig};

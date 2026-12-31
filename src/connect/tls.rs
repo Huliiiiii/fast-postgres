@@ -1,14 +1,17 @@
+mod channel_binding;
+
 use std::future::Future;
 use std::sync::Arc;
 
 use bytes::BytesMut;
 use futures_rustls::TlsConnector;
-use futures_util::TryFutureExt;
 use futures_util::io::AsyncReadExt;
+use futures_util::{FutureExt, TryFutureExt};
 use postgres_protocol::message::frontend;
-use rustls::{ClientConfig, pki_types::ServerName};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection};
 
-use super::{ConnectError, Transport, write_connection_message};
+use super::{ChannelBinding, ConnectError, ScramBinding, Transport, write_connection_message};
 
 /// Settings for securing a PostgreSQL TCP connection with TLS.
 ///
@@ -18,7 +21,7 @@ use super::{ConnectError, Transport, write_connection_message};
 /// ```no_run
 /// use std::{error::Error, fs, sync::Arc};
 ///
-/// use fast_postgres::Tls;
+/// use fast_postgres::{ChannelBinding, Tls};
 /// use rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::CertificateDer};
 ///
 /// fn tls() -> Result<Tls, Box<dyn Error>> {
@@ -32,6 +35,7 @@ use super::{ConnectError, Transport, write_connection_message};
 ///     Ok(Tls {
 ///         server_name: "db.example.com".try_into()?,
 ///         config: Arc::new(config),
+///         channel_binding: ChannelBinding::Prefer,
 ///     })
 /// }
 /// ```
@@ -40,13 +44,15 @@ pub struct Tls {
     /// The DNS name or IP address that rustls verifies against the server certificate.
     pub server_name: ServerName<'static>,
     pub config: Arc<ClientConfig>,
+    pub channel_binding: ChannelBinding,
 }
 
 impl Tls {
     pub(super) fn connect<S: Transport + 'static>(
         &self,
         mut stream: S,
-    ) -> impl Future<Output = Result<Box<dyn Transport>, ConnectError>> {
+    ) -> impl Future<Output = Result<(Box<dyn Transport>, Option<ScramBinding>), ConnectError>>
+    {
         async move {
             {
                 let mut request = BytesMut::new();
@@ -83,6 +89,32 @@ impl Tls {
                 .map_err(ConnectError::context("PostgreSQL TLS handshake failed")))
         }
         .try_flatten()
-        .map_ok(|stream| Box::new(stream) as Box<dyn Transport>)
+        .map(|result| {
+            let stream = result?;
+            let binding = self.channel_binding.for_session(stream.get_ref().1)?;
+            Ok((Box::new(stream) as Box<dyn Transport>, binding))
+        })
+    }
+}
+
+impl ChannelBinding {
+    fn for_session(self, session: &ClientConnection) -> Result<Option<ScramBinding>, ConnectError> {
+        if self == Self::Disable {
+            return Ok(None);
+        }
+        let digest = session
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .and_then(|leaf| channel_binding::tls_server_end_point(leaf.as_ref()));
+        match digest {
+            Some(tls_server_end_point) => Ok(Some(ScramBinding {
+                tls_server_end_point,
+                required: self == Self::Require,
+            })),
+            None if self == Self::Require => Err(ConnectError::new(
+                "no supported tls-server-end-point binding for this server certificate",
+            )),
+            None => Ok(None),
+        }
     }
 }

@@ -5,9 +5,9 @@ use std::{io, thread};
 use async_io::Async;
 use asyncband::oneshot;
 use bytes::{BufMut, BytesMut};
-use fast_postgres::StartupConfig;
 use fast_postgres::error::{ExecuteError, ProtocolError, RequestError};
 use fast_postgres::postgres_types::Type;
+use fast_postgres::{ConnectError, StartupConfig};
 use futures_executor::block_on;
 use futures_util::io::AsyncWriteExt;
 use futures_util::stream::StreamExt;
@@ -312,4 +312,105 @@ fn a_non_utf8_client_encoding_report_leaves_in_flight_outcomes_unknown() {
         },
     )
     .expect("in-flight requests did not receive the client_encoding failure");
+}
+
+fn authenticate(server: impl AsyncFnOnce(Peer)) -> Result<(), ConnectError> {
+    let config = StartupConfig {
+        user: "md5_user".into(),
+        password: Some("password".into()),
+        ..startup_config()
+    };
+    let (address, listener) = listener();
+    block_on(timeout(DEADLINE, async {
+        let client = async {
+            let socket = Async::<TcpStream>::connect(address).await?;
+            config.connect_on(socket, |_| async {}).await.map(|_| ())
+        };
+        let (result, ()) = futures_util::join!(client, async {
+            server(Peer::accept_startup(&listener).await).await;
+        });
+        result
+    }))
+    .expect("authentication timed out")
+}
+
+fn reject_scram_message(tag: u8, body: &[u8]) -> ConnectError {
+    authenticate(async |mut peer| {
+        peer.send(b'R', b"\0\0\0\x0aSCRAM-SHA-256\0SCRAM-SHA-256-PLUS\0\0")
+            .await;
+        let initial = peer.sasl_initial_response("SCRAM-SHA-256").await;
+        assert!(initial.starts_with("n,,"));
+        peer.send(tag, body).await;
+    })
+    .unwrap_err()
+}
+
+#[test]
+fn scram_rejects_unusable_mechanisms_without_sending_credentials() {
+    for offer in [
+        &b"\0\0\0\x0aSCRAM-SHA-256-PLUS\0\0"[..],
+        b"\0\0\0\x0aOTHER\0\0",
+    ] {
+        let error = authenticate(async |mut peer| {
+            peer.send(b'R', offer).await;
+            peer.expect_closed().await;
+        })
+        .unwrap_err();
+        assert!(error.source().is_none());
+    }
+}
+
+#[test]
+fn scram_start_distinguishes_malformed_authentication_from_wrong_phase() {
+    for body in [&b"\0\0\0"[..], b"\0\0\0\x05\x2a\x3d\x8f"] {
+        let error = reject_scram_message(b'R', body);
+        assert!(
+            error
+                .source()
+                .is_some_and(|cause| cause.is::<ProtocolError>())
+        );
+    }
+    for (tag, body) in [(b'R', &b"\0\0\0\x05\x2a\x3d\x8f\xe0"[..]), (b'Z', b"I")] {
+        assert!(reject_scram_message(tag, body).source().is_none());
+    }
+}
+
+#[test]
+fn invalid_scram_challenge_retains_the_authentication_cause() {
+    let error = reject_scram_message(b'R', b"\0\0\0\x0b\xff");
+    let cause = error
+        .source()
+        .and_then(|source| source.downcast_ref::<io::Error>())
+        .unwrap();
+    assert_eq!(cause.kind(), io::ErrorKind::InvalidInput);
+    assert!(cause.get_ref().unwrap().is::<std::str::Utf8Error>());
+}
+
+#[test]
+fn password_authentication_sends_the_requested_response_and_waits_for_ready() {
+    let cases: [(&[u8], &[u8]); 2] = [
+        (b"\0\0\0\x03", b"password\0"),
+        // MD5 vector from postgres-protocol's authentication tests.
+        (
+            b"\0\0\0\x05\x2a\x3d\x8f\xe0",
+            b"md562af4dd09bbb41884907a838a3233294\0",
+        ),
+    ];
+    for (challenge, expected) in cases {
+        for authenticated in [false, true] {
+            let result = authenticate(async |mut peer| {
+                peer.send(b'R', challenge).await;
+                assert_eq!(peer.read(b'p').await, expected);
+                if authenticated {
+                    peer.authentication_ok().await;
+                }
+                peer.send(b'Z', b"I").await;
+            });
+            if authenticated {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().source().is_none());
+            }
+        }
+    }
 }

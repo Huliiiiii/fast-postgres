@@ -37,6 +37,7 @@ pub fn tls_config(ca: impl AsRef<std::path::Path>) -> Result<Config, Box<dyn std
             host: "127.0.0.1".into(),
             port: fixture_port(),
             tls: Some(fast_postgres::Tls {
+                channel_binding: fast_postgres::ChannelBinding::Prefer,
                 server_name: "localhost".try_into()?,
                 config: tls.into(),
             }),

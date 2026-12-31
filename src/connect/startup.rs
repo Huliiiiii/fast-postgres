@@ -1,6 +1,6 @@
 use bytes::{Buf, BytesMut};
 use postgres_protocol::authentication::md5_hash;
-use postgres_protocol::authentication::sasl::{self, ChannelBinding, ScramSha256};
+use postgres_protocol::authentication::sasl::{self, ScramSha256};
 use postgres_protocol::message::backend::{
     AUTHENTICATION_TAG, BACKEND_KEY_DATA_TAG, ERROR_RESPONSE_TAG, NOTICE_RESPONSE_TAG,
     READY_FOR_QUERY_TAG,
@@ -10,27 +10,61 @@ use postgres_protocol::message::frontend;
 use crate::error::{DatabaseError, ProtocolError};
 use crate::wire;
 
-use super::ConnectError;
+use super::{ConnectError, StartupConfig};
 
-fn parse_sasl_mechanisms(body: &[u8]) -> Result<bool, ProtocolError> {
+pub(super) struct ScramBinding {
+    pub(super) tls_server_end_point: Vec<u8>,
+    pub(super) required: bool,
+}
+
+pub(super) struct ScramMechanisms {
+    plain: bool,
+    plus: bool,
+}
+
+impl ScramMechanisms {
+    fn select(
+        self,
+        binding: Option<ScramBinding>,
+    ) -> Result<(&'static str, sasl::ChannelBinding), ConnectError> {
+        match binding {
+            Some(binding) if self.plus => Ok((
+                sasl::SCRAM_SHA_256_PLUS,
+                sasl::ChannelBinding::tls_server_end_point(binding.tls_server_end_point),
+            )),
+            Some(binding) if binding.required => {
+                Err(ConnectError::new("SCRAM-SHA-256-PLUS is required"))
+            }
+            Some(_) if self.plain => Ok((sasl::SCRAM_SHA_256, sasl::ChannelBinding::unrequested())),
+            None if self.plain => Ok((sasl::SCRAM_SHA_256, sasl::ChannelBinding::unsupported())),
+            _ => Err(ConnectError::new(
+                "server offered no usable SCRAM mechanism",
+            )),
+        }
+    }
+}
+
+fn parse_sasl_mechanisms(body: &[u8]) -> Result<ScramMechanisms, ProtocolError> {
     let mechanisms = body
         .strip_suffix(b"\0\0")
         .ok_or(ProtocolError::new("invalid SASL mechanism list"))?;
-    let mut offers_scram_sha256 = false;
+    let mut plain = false;
+    let mut plus = false;
     for mechanism in mechanisms.split(|&byte| byte == 0) {
         if mechanism.is_empty() {
             return Err(ProtocolError::new("empty mechanism in SASL mechanism list"));
         }
-        offers_scram_sha256 |= mechanism == sasl::SCRAM_SHA_256.as_bytes();
+        plain |= mechanism == sasl::SCRAM_SHA_256.as_bytes();
+        plus |= mechanism == sasl::SCRAM_SHA_256_PLUS.as_bytes();
     }
-    Ok(offers_scram_sha256)
+    Ok(ScramMechanisms { plain, plus })
 }
 
 pub(super) enum AuthMessage<'a> {
     Ok,
     CleartextPassword,
     Md5Password([u8; 4]),
-    Sasl { offers_scram_sha256: bool },
+    Sasl(ScramMechanisms),
     SaslContinue(&'a [u8]),
     SaslFinal(&'a [u8]),
     Unsupported(i32),
@@ -52,9 +86,7 @@ impl<'a> AuthMessage<'a> {
             (5, _) => Err(ProtocolError::new(
                 "invalid AuthenticationMD5Password salt length",
             )),
-            (10, mechanisms) => Ok(Self::Sasl {
-                offers_scram_sha256: parse_sasl_mechanisms(mechanisms)?,
-            }),
+            (10, mechanisms) => Ok(Self::Sasl(parse_sasl_mechanisms(mechanisms)?)),
             (11, challenge) => Ok(Self::SaslContinue(challenge)),
             (12, verifier) => Ok(Self::SaslFinal(verifier)),
             (method, _) => Ok(Self::Unsupported(method)),
@@ -102,6 +134,7 @@ pub(super) enum Startup<'a> {
     Authenticate {
         user: &'a str,
         password: Option<&'a str>,
+        binding: Option<ScramBinding>,
     },
     ScramContinue(ScramSha256),
     ScramFinal(ScramSha256),
@@ -120,32 +153,38 @@ pub(super) enum StartupAction<'a> {
 
 impl<'a> Startup<'a> {
     pub(super) fn start(
-        user: &'a str,
-        database: &str,
-        password: Option<&'a str>,
+        config: &'a StartupConfig,
+        binding: Option<ScramBinding>,
     ) -> Result<StartupAction<'a>, ConnectError> {
         let mut bytes = BytesMut::new();
-        frontend::startup_message(
-            [
-                ("user", user),
-                ("database", database),
-                ("client_encoding", "UTF8"),
-            ],
-            &mut bytes,
-        )
-        .map_err(ConnectError::context("failed to encode StartupMessage"))?;
+        let parameters = [
+            ("user", config.user.as_str()),
+            ("database", config.database.as_str()),
+            ("client_encoding", "UTF8"),
+        ];
+        frontend::startup_message(parameters, &mut bytes)
+            .map_err(ConnectError::context("failed to encode StartupMessage"))?;
 
         Ok(StartupAction::Write {
             bytes,
-            startup: Self::Authenticate { user, password },
+            startup: Self::Authenticate {
+                user: &config.user,
+                password: config.password.as_deref(),
+                binding,
+            },
         })
     }
 
-    fn start_scram(password: &[u8]) -> Result<StartupAction<'a>, ConnectError> {
-        let scram = ScramSha256::new(password, ChannelBinding::unsupported());
+    fn start_scram(
+        password: &[u8],
+        offered: ScramMechanisms,
+        binding: Option<ScramBinding>,
+    ) -> Result<StartupAction<'a>, ConnectError> {
+        let (mechanism, channel_binding) = offered.select(binding)?;
+        let scram = ScramSha256::new(password, channel_binding);
         let mut bytes = BytesMut::new();
 
-        frontend::sasl_initial_response(sasl::SCRAM_SHA_256, scram.message(), &mut bytes).map_err(
+        frontend::sasl_initial_response(mechanism, scram.message(), &mut bytes).map_err(
             ConnectError::context("failed to encode SASLInitialResponse"),
         )?;
 
@@ -158,8 +197,15 @@ impl<'a> Startup<'a> {
     fn authenticate(
         user: &str,
         password: Option<&str>,
+        binding: Option<ScramBinding>,
         message: AuthMessage<'_>,
     ) -> Result<StartupAction<'a>, ConnectError> {
+        if binding.as_ref().is_some_and(|binding| binding.required)
+            && !matches!(message, AuthMessage::Sasl(_))
+        {
+            return Err(ConnectError::new("SCRAM-SHA-256-PLUS is required"));
+        }
+
         let password = || {
             password.map(str::as_bytes).ok_or_else(|| {
                 ConnectError::new("server requested a password but none was configured")
@@ -181,17 +227,7 @@ impl<'a> Startup<'a> {
                 frontend::password_message(hash.as_bytes(), &mut bytes)
                     .map_err(ConnectError::context("failed to encode PasswordMessage"))?;
             }
-            AuthMessage::Sasl {
-                offers_scram_sha256,
-            } => {
-                let password = password()?;
-                if !offers_scram_sha256 {
-                    return Err(ConnectError::new(
-                        "server did not advertise SCRAM-SHA-256, the only SASL mechanism supported by this driver",
-                    ));
-                }
-                return Self::start_scram(password);
-            }
+            AuthMessage::Sasl(offered) => return Self::start_scram(password()?, offered, binding),
             AuthMessage::SaslContinue(_) | AuthMessage::SaslFinal(_) => {
                 return Err(ConnectError::new("unexpected SCRAM authentication message"));
             }
@@ -247,9 +283,13 @@ impl<'a> Startup<'a> {
         }
 
         match self {
-            Self::Authenticate { user, password } => match message {
+            Self::Authenticate {
+                user,
+                password,
+                binding,
+            } => match message {
                 StartupServerMessage::Authentication(message) => {
-                    Self::authenticate(user, password, message)
+                    Self::authenticate(user, password, binding, message)
                 }
                 _ => Err(ConnectError::new("expected an authentication message")),
             },

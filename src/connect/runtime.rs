@@ -10,7 +10,7 @@ use futures_util::FutureExt;
 
 #[cfg(feature = "tls")]
 pub(super) use super::tls::Tls;
-use super::{ConnectError, StartupConfig, Transport};
+use super::{ConnectError, ScramBinding, StartupConfig, Transport};
 
 /// Configuration for opening a PostgreSQL connection.
 #[derive(Clone)]
@@ -43,11 +43,21 @@ pub enum Endpoint {
     },
 }
 
+#[cfg(feature = "tls")]
+/// Controls whether SCRAM authentication uses channel binding.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ChannelBinding {
+    Disable,
+    #[default]
+    Prefer,
+    Require,
+}
+
 pub(super) async fn open_tcp<S: Transport + 'static>(
     connect: impl Future<Output = io::Result<S>>,
     set_nodelay: impl FnOnce(&S) -> io::Result<()>,
     tls: Option<&Tls>,
-) -> Result<Box<dyn Transport>, ConnectError> {
+) -> Result<(Box<dyn Transport>, Option<ScramBinding>), ConnectError> {
     let stream = connect
         .await
         .map_err(ConnectError::context("failed to open a TCP connection"))?;
@@ -57,7 +67,7 @@ pub(super) async fn open_tcp<S: Transport + 'static>(
     match tls {
         #[cfg(feature = "tls")]
         Some(tls) => tls.connect(stream).await,
-        _ => Ok(Box::new(stream)),
+        _ => Ok((Box::new(stream), None)),
     }
 }
 
