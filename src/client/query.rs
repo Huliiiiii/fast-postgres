@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::marker::PhantomData;
 
-use crate::RowTypes;
+use crate::DecodeRow;
 use crate::error::SubmitError;
 use crate::params::ParameterTypes;
 use crate::wire;
@@ -43,9 +43,10 @@ impl<'client, 'statement, 'params, P: ParameterTypes> Query<'client, 'statement,
 
     /// Submits the query and yields a stream of decoded rows.
     ///
-    /// Decodes each row into the owned tuple described by [`R`](RowTypes).
-    /// The markers in `R` must match the PostgreSQL types of the leading result columns in order.
-    /// Any remaining columns are ignored.
+    /// Decode each row as the type specified by [`R`](trait@DecodeRow).
+    ///
+    /// Ignores the rest of the columns.
+    /// The column types must match even if the query returns no rows.
     ///
     /// ```no_run
     /// use fast_postgres::{Client, QueryError, params::Int4};
@@ -60,7 +61,7 @@ impl<'client, 'statement, 'params, P: ParameterTypes> Query<'client, 'statement,
     ///     Ok(())
     /// }
     /// ```
-    pub fn decode_as<R: RowTypes>(
+    pub fn decode_as<R: DecodeRow>(
         self,
     ) -> impl Future<Output = Result<TypedRows<'client, R>, SubmitError>> {
         self.scope

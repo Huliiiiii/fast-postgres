@@ -1,24 +1,108 @@
-use crate::params::TypeRepr;
+use crate::params::{self, Array, Nullable, TypeRepr};
 use crate::wire;
 
-mod sealed {
+pub(crate) mod sealed {
     use crate::wire;
 
     pub trait Decode<V> {
+        fn validate_columns(columns: &[wire::ColumnMeta]) -> Result<(), wire::DecodeError>;
         fn decode(row: wire::Row<'_>) -> Result<V, wire::DecodeError>;
     }
 }
 
-/// A tuple of PostgreSQL type markers in SELECT list order for [`Query::decode_as`](crate::Query::decode_as).
+pub trait ColumnType: 'static {
+    type Repr: TypeRepr;
+
+    fn validate(column: &wire::ColumnMeta, index: usize) -> Result<(), wire::DecodeError> {
+        column.check_type::<Output<Self>>(index).map(|_| ())
+    }
+}
+
+type Output<T> = <<T as ColumnType>::Repr as TypeRepr>::Output;
+
+impl<T: TypeRepr> ColumnType for T {
+    type Repr = T;
+
+    fn validate(column: &wire::ColumnMeta, index: usize) -> Result<(), wire::DecodeError> {
+        column.check_oid(index, T::OID.get())
+    }
+}
+
+impl<T: ColumnType> ColumnType for Option<T> {
+    type Repr = Nullable<T::Repr>;
+
+    fn validate(column: &wire::ColumnMeta, index: usize) -> Result<(), wire::DecodeError> {
+        T::validate(column, index)
+    }
+}
+
+macro_rules! rust_column_types {
+    ($($rust:ty => $marker:ident),+ $(,)?) => {
+        $(
+            impl ColumnType for $rust {
+                type Repr = params::$marker;
+            }
+
+            impl ColumnType for Vec<$rust> {
+                type Repr = Array<params::$marker>;
+            }
+
+            impl ColumnType for Vec<Option<$rust>> {
+                type Repr = Array<Nullable<params::$marker>>;
+            }
+        )+
+    };
+}
+
+rust_column_types! {
+    bool => Bool,
+    i16 => Int2,
+    i32 => Int4,
+    i64 => Int8,
+    f32 => Float4,
+    f64 => Float8,
+    String => Text,
+    Vec<u8> => Bytea,
+}
+
+#[cfg(feature = "jiff")]
+rust_column_types! {
+    jiff::civil::Date => Date,
+    jiff::civil::Time => Time,
+    jiff::civil::DateTime => Timestamp,
+    jiff::Timestamp => Timestamptz,
+}
+
+/// Builds a value from a row's decoded columns.
+pub trait DecodeRow {
+    /// The columns to decode, in query order.
+    type Columns: RowTypes;
+
+    type Output;
+
+    fn from_values(values: <Self::Columns as RowTypes>::Values) -> Self::Output;
+}
+
+impl<R: RowTypes> DecodeRow for R {
+    type Columns = R;
+    type Output = R::Values;
+
+    #[inline]
+    fn from_values(values: R::Values) -> R::Values {
+        values
+    }
+}
+
+/// A tuple describing the result columns to decode.
 ///
-/// Use the built-in markers in [`crate::params`] in result column order.
-/// Each decoded column must consistent with the marker's PostgreSQL type and use binary format.
-/// Wrap a marker in [`Nullable`](crate::params::Nullable) to receive SQL `NULL` as `None`.
+/// A Rust type can accept several PostgreSQL types.
+/// A marker accepts only the PostgreSQL type it names.
+/// For example, `String` accepts both `text` and `varchar`, while [`params::Text`] accepts only `text`.
 pub trait RowTypes: sealed::Decode<Self::Values> + 'static {
-    /// The expected PostgreSQL type OIDs for the columns decoded by this tuple.
+    /// The PostgreSQL type OIDs associated with the tuple elements.
     const OIDS: &'static [u32];
 
-    /// The owned Rust tuple produced for each row.
+    /// The tuple of decoded Rust values.
     type Values: 'static;
 }
 
@@ -28,32 +112,42 @@ impl RowTypes for () {
 }
 
 impl sealed::Decode<()> for () {
+    fn validate_columns(_: &[wire::ColumnMeta]) -> Result<(), wire::DecodeError> {
+        Ok(())
+    }
+
     fn decode(_: wire::Row<'_>) -> Result<(), wire::DecodeError> {
         Ok(())
     }
 }
 
 macro_rules! row_tuples {
-    (@impl $($marker:ident:$index:tt),+) => {
-        impl<$($marker: TypeRepr),+> RowTypes for ($($marker,)+) {
-            const OIDS: &'static [u32] = &[$($marker::OID.get()),+];
-            type Values = ($($marker::Output,)+);
+    (@impl $($column:ident:$index:tt),+) => {
+        impl<$($column: ColumnType),+> RowTypes for ($($column,)+) {
+            const OIDS: &'static [u32] = &[$(<$column::Repr as TypeRepr>::OID.get()),+];
+            type Values = ($(Output<$column>,)+);
         }
 
-        impl<$($marker: TypeRepr),+> sealed::Decode<($($marker::Output,)+)> for ($($marker,)+) {
+        impl<$($column: ColumnType),+> sealed::Decode<($(Output<$column>,)+)> for ($($column,)+) {
+            fn validate_columns(columns: &[wire::ColumnMeta]) -> Result<(), wire::DecodeError> {
+                wire::check_column_count(columns, Self::OIDS.len())?;
+                $($column::validate(&columns[$index], $index)?;)+
+                Ok(())
+            }
+
             #[inline]
-            fn decode(row: wire::Row<'_>) -> Result<($($marker::Output,)+), wire::DecodeError> {
-                Ok(($($marker::decode($index, row.raw_value($index))?,)+))
+            fn decode(row: wire::Row<'_>) -> Result<($(Output<$column>,)+), wire::DecodeError> {
+                Ok(($($column::Repr::decode($index, row.raw_value($index))?,)+))
             }
         }
     };
     (@prefix [$($prefix:ident:$prefix_index:tt),*]) => {};
-    (@prefix [$($prefix:ident:$prefix_index:tt),*] $marker:ident:$index:tt $(, $rest:ident:$rest_index:tt)*) => {
-        row_tuples!(@impl $($prefix:$prefix_index,)* $marker:$index);
-        row_tuples!(@prefix [$($prefix:$prefix_index,)* $marker:$index] $($rest:$rest_index),*);
+    (@prefix [$($prefix:ident:$prefix_index:tt),*] $column:ident:$index:tt $(, $rest:ident:$rest_index:tt)*) => {
+        row_tuples!(@impl $($prefix:$prefix_index,)* $column:$index);
+        row_tuples!(@prefix [$($prefix:$prefix_index,)* $column:$index] $($rest:$rest_index),*);
     };
-    ($($marker:ident:$index:tt),+) => {
-        row_tuples!(@prefix [] $($marker:$index),+);
+    ($($column:ident:$index:tt),+) => {
+        row_tuples!(@prefix [] $($column:$index),+);
     };
 }
 

@@ -122,16 +122,11 @@ fn queries_and_prepared_statements_return_typed_values() -> Result<(), Box<dyn s
             .await?
             .try_collect::<Vec<_>>()
             .await?;
-        assert_eq!(
+        insta::assert_compact_debug_snapshot!(
             rows,
-            [(
-                123,
-                None,
-                vec![1, 2, 3],
-                vec![Some(String::from("value")), None],
-                None,
-            )]
+            @r#"[(123, None, [1, 2, 3], [Some("value"), None], None)]"#
         );
+
         let rows = {
             let statement = client
                 .prepare::<(Int4, Text)>("SELECT $1 + n, CASE WHEN n = 1 THEN $2 END, true FROM generate_series(1, 2) n ORDER BY n")
@@ -142,10 +137,8 @@ fn queries_and_prepared_statements_return_typed_values() -> Result<(), Box<dyn s
                 .decode_as::<(Int4, Nullable<Text>)>()
                 .await?
         };
-        assert_eq!(
-            rows.try_collect::<Vec<_>>().await?,
-            [(42, Some(String::from("value"))), (43, None)]
-        );
+        let rows = rows.try_collect::<Vec<_>>().await?;
+        insta::assert_compact_debug_snapshot!(rows, @r#"[(42, Some("value")), (43, None)]"#);
 
         let rows = client
             .query::<()>("SELECT n, NULL::text FROM generate_series(1, 2) n", ())
@@ -270,7 +263,7 @@ fn query_and_execute_preserve_optional_row_counts() -> Result<(), Box<dyn std::e
 
             let mut rows = client
                 .query_prepared(&statement, ())
-                .decode_with(|_| Ok(()))
+                .decode_as::<()>()
                 .await?;
             while rows.try_next().await?.is_some() {}
             assert_eq!(rows.rows_affected(), expected, "{sql}");

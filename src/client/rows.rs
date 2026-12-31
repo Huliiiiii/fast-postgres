@@ -8,9 +8,10 @@ use asyncband::mpsc;
 use futures_channel::oneshot;
 use futures_util::Stream;
 
-use crate::RowTypes;
+use crate::DecodeRow;
 use crate::driver;
 use crate::error::{ProtocolError, RequestError, SubmitError};
+use crate::row_types::sealed::Decode as _;
 use crate::wire;
 
 #[cfg(test)]
@@ -131,11 +132,18 @@ impl RowStream {
     }
 }
 
+/// Decodes a query row into a Rust value.
 pub trait RowDecoder {
     type Output;
 
-    const OIDS: &'static [u32];
+    /// # Errors
+    ///
+    /// Returns an error if the column metadata alone shows that the result cannot be decoded.
+    fn validate_columns(columns: &[wire::ColumnMeta]) -> Result<(), wire::DecodeError>;
 
+    /// # Errors
+    ///
+    /// Returns an error if the decoder cannot convert this row into [`Self::Output`].
     fn decode(&mut self, row: wire::Row<'_>) -> Result<Self::Output, wire::DecodeError>;
 }
 
@@ -145,7 +153,9 @@ where
 {
     type Output = T;
 
-    const OIDS: &'static [u32] = &[];
+    fn validate_columns(_: &[wire::ColumnMeta]) -> Result<(), wire::DecodeError> {
+        Ok(())
+    }
 
     #[inline]
     fn decode(&mut self, row: wire::Row<'_>) -> Result<T, wire::DecodeError> {
@@ -155,14 +165,25 @@ where
 
 pub(crate) type TypedDecoder<R> = PhantomData<fn() -> R>;
 
-impl<R: RowTypes> RowDecoder for TypedDecoder<R> {
-    type Output = R::Values;
+impl<R: DecodeRow> RowDecoder for TypedDecoder<R> {
+    type Output = R::Output;
 
-    const OIDS: &'static [u32] = R::OIDS;
+    /// Checks the result columns against `R::Columns`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - The result has too few columns.
+    /// - A column has an unexpected type.
+    /// - A column is not in binary format.
+    fn validate_columns(columns: &[wire::ColumnMeta]) -> Result<(), wire::DecodeError> {
+        R::Columns::validate_columns(columns)
+    }
 
     #[inline]
-    fn decode(&mut self, row: wire::Row<'_>) -> Result<R::Values, wire::DecodeError> {
-        R::decode(row)
+    fn decode(&mut self, row: wire::Row<'_>) -> Result<R::Output, wire::DecodeError> {
+        R::Columns::decode(row).map(R::from_values)
     }
 }
 
@@ -178,7 +199,7 @@ pub struct Rows<'a, D> {
     decoder: D,
 }
 
-/// A stream of decoded tuples using the PostgreSQL types in `R`.
+/// A stream of decoded rows described by [`R`](trait@DecodeRow).
 pub type TypedRows<'a, R> = Rows<'a, TypedDecoder<R>>;
 
 impl<'a, D> Rows<'a, D> {
@@ -235,13 +256,6 @@ impl<'a, D> Rows<'a, D> {
 }
 
 impl<D: RowDecoder> Rows<'_, D> {
-    fn validate_columns(columns: &[wire::ColumnMeta]) -> Result<(), wire::DecodeError> {
-        if D::OIDS.is_empty() {
-            return Ok(());
-        }
-        wire::check_compatibility(columns, D::OIDS)
-    }
-
     fn poll_fill_batch(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), QueryError>> {
         // A complete response can include both rows and a command error.
         // Deliver the rows first.
@@ -277,7 +291,7 @@ impl<D: RowDecoder> Rows<'_, D> {
                 let column_error = rows
                     .columns
                     .as_deref()
-                    .and_then(|columns| Self::validate_columns(columns).err());
+                    .and_then(|columns| D::validate_columns(columns).err());
                 if column_error.is_none() {
                     self.columns = rows.columns;
                     self.frames = rows.batch;
@@ -303,7 +317,7 @@ impl<D: RowDecoder> Rows<'_, D> {
                 return;
             }
         };
-        match Self::validate_columns(columns.as_deref().unwrap_or_default()) {
+        match D::validate_columns(columns.as_deref().unwrap_or_default()) {
             Ok(()) => self.columns = columns,
             Err(error) => self.stream.complete_reading(Some(error)),
         }

@@ -89,7 +89,7 @@ fn cancelled_begin_rolls_back_before_the_connection_resumes_queries() {
             rollback_seen_rx.await.unwrap();
             let rows = client
                 .query::<()>("UPDATE items SET value = 1", ())
-                .decode_with(|_| Ok(()))
+                .decode_as::<()>()
                 .await
                 .unwrap();
             query_queued_tx.send(()).unwrap();
@@ -337,7 +337,7 @@ fn an_undispatched_query_reports_the_cleanup_error_that_retired_the_session() {
             drop(client.transaction().await.unwrap());
             let rows = client
                 .query::<()>("SELECT 1", ())
-                .decode_with(|_| Ok(()))
+                .decode_as::<()>()
                 .await
                 .unwrap();
             query_queued_tx.send(()).unwrap();
@@ -481,7 +481,7 @@ fn returning_a_lease_while_sql_commit_is_in_flight_resets_and_reuses_the_connect
             lease.execute::<()>("BEGIN", ()).await.unwrap();
             let commit = lease
                 .query::<()>("COMMIT", ())
-                .decode_with(|_| Ok(()))
+                .decode_as::<()>()
                 .await
                 .unwrap();
             commit_seen_rx.await.unwrap();

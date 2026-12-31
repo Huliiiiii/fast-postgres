@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 
 use futures_util::StreamExt;
 
-use crate::RowTypes;
+use crate::DecodeRow;
 use crate::client::{PrepareError, QueryError, RowDecoder, Statement, TypedDecoder};
 use crate::driver;
 use crate::error::{ExecuteError, RequestError, SubmitError};
@@ -97,10 +97,10 @@ impl<'client, S: Read + Write, P: ParameterTypes> Query<'client, '_, '_, S, P> {
         })
     }
 
-    /// Queues the query and returns an iterator of owned tuples.
+    /// Decode each row as the type specified by [`R`](trait@DecodeRow).
     ///
-    /// The types in `R` must match the leading result columns in order.
-    /// The iterator checks these types even for empty results and ignores any extra columns.
+    /// Ignores the rest of the columns.
+    /// The column types must match even if the query returns no rows.
     ///
     /// ```no_run
     /// use std::io::{Read, Write};
@@ -115,7 +115,7 @@ impl<'client, S: Read + Write, P: ParameterTypes> Query<'client, '_, '_, S, P> {
     ///     Ok(())
     /// }
     /// ```
-    pub fn decode_as<R: RowTypes>(self) -> Result<TypedRows<'client, S, R>, SubmitError> {
+    pub fn decode_as<R: DecodeRow>(self) -> Result<TypedRows<'client, S, R>, SubmitError> {
         let rows = self.driver.run(self.query.decode_as::<R>())?;
         Ok(Rows {
             rows,

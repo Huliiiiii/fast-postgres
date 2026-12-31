@@ -1,11 +1,11 @@
 use bytes::{BufMut, BytesMut};
 use futures_executor::block_on;
 use futures_util::{StreamExt, poll};
-use postgres_types::Type;
+use postgres_types::{ToSql, Type};
 
 use super::*;
 use crate::error::DatabaseError;
-use crate::params::{Int4, Text};
+use crate::params::Int4;
 
 fn int4_batch(values: &[i32]) -> wire::RowFrames {
     let mut frames = BytesMut::new();
@@ -102,10 +102,46 @@ fn for_each_row_releases_the_receiver_and_consumer_on_decode_error() {
 }
 
 #[test]
+fn typed_rows_decode_rust_types_and_markers_in_the_same_tuple() {
+    let columns = [Type::INT4, Type::VARCHAR, Type::BYTEA, Type::VARCHAR_ARRAY]
+        .map(|ty| wire::ColumnMeta::binary("value", &ty));
+    let mut array = BytesMut::new();
+    [Some("x"), None]
+        .as_slice()
+        .to_sql(&Type::VARCHAR_ARRAY, &mut array)
+        .unwrap();
+
+    let mut frame = BytesMut::from(&b"D\0\0\0\0"[..]);
+    frame.put_u16(u16::try_from(columns.len()).unwrap());
+    for raw in [7_i32.to_be_bytes().as_slice(), b"abc", b"\xff", &array] {
+        frame.put_i32(i32::try_from(raw.len()).unwrap());
+        frame.put_slice(raw);
+    }
+    let len = u32::try_from(frame.len() - 1).unwrap();
+    frame[1..5].copy_from_slice(&len.to_be_bytes());
+
+    let (tx, rx) = oneshot::channel();
+    let rows =
+        TypedRows::<(Int4, Option<String>, Vec<u8>, Vec<Option<String>>)>::new(rx, PhantomData);
+    assert!(
+        tx.send(driver::QueryResponse::Complete {
+            rows: driver::FirstRows {
+                columns: Some(driver::RowColumns::Portal(Box::new(columns))),
+                batch: Some(wire::RowFrames::shared(frame.freeze())),
+            },
+            result: Ok(Some(1)),
+        })
+        .is_ok()
+    );
+    let rows = block_on(rows.collect_all()).unwrap();
+    insta::assert_compact_debug_snapshot!(rows, @r#"[(7, Some("abc"), [255], [Some("x"), None])]"#);
+}
+
+#[test]
 fn typed_rows_wait_for_completion_before_reporting_a_column_mismatch() {
     block_on(async {
         let (completion_tx, completion_rx) = oneshot::channel();
-        let mut rows = TypedRows::<(Text,)>::new(streaming(&[], completion_rx), PhantomData);
+        let mut rows = TypedRows::<(String,)>::new(streaming(&[], completion_rx), PhantomData);
 
         assert!(poll!(rows.next()).is_pending());
         completion_tx.send(Ok(Some(0))).unwrap();

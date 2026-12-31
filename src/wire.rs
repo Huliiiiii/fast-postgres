@@ -45,6 +45,48 @@ impl ColumnMeta {
     pub fn type_oid(&self) -> u32 {
         self.type_oid
     }
+
+    fn check_binary(&self, index: usize) -> Result<(), DecodeError> {
+        if self.format != BINARY_RESULT_FORMAT {
+            return Err(DecodeError::at_column(
+                index,
+                ColumnDecodeError::UnsupportedFormat,
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn check_oid(&self, index: usize, expected: u32) -> Result<(), DecodeError> {
+        self.check_binary(index)?;
+        let actual = self.type_oid;
+        if actual != expected {
+            return Err(DecodeError::at_column(
+                index,
+                ColumnDecodeError::TypeOidMismatch { expected, actual },
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_type<'row, T: FromSql<'row>>(
+        &self,
+        index: usize,
+    ) -> Result<Type, DecodeError> {
+        self.check_binary(index)?;
+        let ty = Type::from_oid(self.type_oid).ok_or_else(|| {
+            DecodeError::at_column(index, ColumnDecodeError::UnknownType(self.type_oid))
+        })?;
+
+        if !T::accepts(&ty) {
+            return Err(DecodeError::at_column(
+                index,
+                ColumnDecodeError::TypeMismatch(WrongType::new::<T>(ty)),
+            ));
+        }
+
+        Ok(ty)
+    }
 }
 
 /// The reason a query result row could not be decoded.
@@ -163,31 +205,16 @@ impl DecodeError {
     }
 }
 
-pub(crate) fn check_compatibility(
+#[inline]
+pub const fn check_column_count(
     columns: &[ColumnMeta],
-    expected_oids: &[u32],
+    expected: usize,
 ) -> Result<(), DecodeError> {
-    if columns.len() < expected_oids.len() {
+    if columns.len() < expected {
         return Err(DecodeError(DecodeFailure::ColumnCountMismatch {
-            expected: expected_oids.len(),
+            expected,
             actual: columns.len(),
         }));
-    }
-
-    for (index, (column, &expected)) in columns.iter().zip(expected_oids).enumerate() {
-        if column.format != BINARY_RESULT_FORMAT {
-            return Err(DecodeError::at_column(
-                index,
-                ColumnDecodeError::UnsupportedFormat,
-            ));
-        }
-        let actual = column.type_oid;
-        if actual != expected {
-            return Err(DecodeError::at_column(
-                index,
-                ColumnDecodeError::TypeOidMismatch { expected, actual },
-            ));
-        }
     }
     Ok(())
 }
@@ -290,26 +317,7 @@ impl<'row> Row<'row> {
     /// Decodes the value at the zero-based column index as `T`.
     pub fn try_get<T: FromSql<'row>>(&self, index: usize) -> Result<T, DecodeError> {
         let raw = self.try_get_raw(index)?;
-        let column = &self.columns[index];
-
-        if column.format != BINARY_RESULT_FORMAT {
-            return Err(DecodeError::at_column(
-                index,
-                ColumnDecodeError::UnsupportedFormat,
-            ));
-        }
-
-        let ty = Type::from_oid(column.type_oid).ok_or_else(|| {
-            DecodeError::at_column(index, ColumnDecodeError::UnknownType(column.type_oid))
-        })?;
-
-        if !T::accepts(&ty) {
-            return Err(DecodeError::at_column(
-                index,
-                ColumnDecodeError::TypeMismatch(WrongType::new::<T>(ty)),
-            ));
-        }
-
+        let ty = self.columns[index].check_type::<T>(index)?;
         decode_value(index, &ty, raw)
     }
 }

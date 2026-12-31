@@ -11,8 +11,8 @@ mod simd_text;
 mod wire;
 
 pub use client::{
-    Client, PrepareError, Query, QueryError, Rows, Statement, Transaction, TransactionError,
-    TypedRows,
+    Client, PrepareError, Query, QueryError, RowDecoder, Rows, Statement, Transaction,
+    TransactionError, TypedRows,
 };
 #[cfg(any(feature = "smol", feature = "tokio"))]
 pub use connect::{Config, Endpoint, Tls};
@@ -20,7 +20,7 @@ pub use connect::{ConnectError, StartupConfig};
 pub use driver::Driver;
 pub use pool::{Lease, Pool};
 pub use postgres_types;
-pub use row_types::RowTypes;
+pub use row_types::{DecodeRow, RowTypes};
 #[cfg(feature = "simd-utf8")]
 pub use simd_text::SimdText;
 pub use wire::{ColumnMeta, DecodeError, DecodeErrorKind, Row};

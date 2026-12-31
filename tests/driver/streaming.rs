@@ -353,13 +353,13 @@ fn dropping_a_queued_query_keeps_its_sql_off_the_socket() {
 
             let cancelled = client
                 .query::<()>("UPDATE items SET value = 99", ())
-                .decode_with(|_| Ok(()))
+                .decode_as::<()>()
                 .await
                 .unwrap();
             drop(cancelled);
             let sentinel = client
                 .query::<()>("UPDATE items SET value = 2", ())
-                .decode_with(|_| Ok(()))
+                .decode_as::<()>()
                 .await
                 .unwrap();
             sentinel_queued_tx.send(()).unwrap();

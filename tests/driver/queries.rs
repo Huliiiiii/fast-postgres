@@ -495,12 +495,12 @@ fn an_invalid_frame_length_retires_the_connection_and_reports_unknown_outcomes()
         async |client| {
             let select = client
                 .query::<()>("SELECT value FROM items", ())
-                .decode_with(|_| Ok(()))
+                .decode_as::<()>()
                 .await
                 .unwrap();
             let update = client
                 .query::<()>("UPDATE items SET value = 1", ())
-                .decode_with(|_| Ok(()))
+                .decode_as::<()>()
                 .await
                 .unwrap();
 
