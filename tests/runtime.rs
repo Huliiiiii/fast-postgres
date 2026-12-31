@@ -1,3 +1,8 @@
+mod fixtures;
+#[cfg(feature = "tokio")]
+#[path = "fixtures/transport.rs"]
+mod transport;
+
 use std::net::TcpStream;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -5,27 +10,17 @@ use std::thread;
 
 use async_io::{Async, Timer};
 #[cfg(feature = "tokio")]
-use fast_postgres::{Config, Endpoint, Tls};
-use fast_postgres::{Pool, StartupConfig};
+use fast_postgres::Config;
+use fast_postgres::Pool;
 use futures_executor::block_on;
 use futures_util::TryStreamExt;
 
-fn startup_config() -> StartupConfig {
-    StartupConfig {
-        user: "fixture_user".into(),
-        database: "fixture_db".into(),
-        password: None,
-    }
-}
+use fixtures::{fixture_port, startup_config};
 
 #[test]
 #[ignore = "requires a PostgreSQL fixture"]
 fn host_driven_connections_roll_back_and_return_to_the_pool() {
-    let port = std::env::var("FAST_POSTGRES_TEST_PORT")
-        .expect("set FAST_POSTGRES_TEST_PORT to the PostgreSQL fixture")
-        .parse()
-        .unwrap();
-    let address = ([127, 0, 0, 1], port);
+    let address = ([127, 0, 0, 1], fixture_port());
     let config = startup_config();
     let drivers = Arc::new(Mutex::new(Vec::new()));
     let driver_threads = Arc::clone(&drivers);
@@ -101,21 +96,6 @@ fn host_driven_connections_roll_back_and_return_to_the_pool() {
 }
 
 #[cfg(feature = "tokio")]
-fn fixture_tls_config() -> Result<Arc<rustls::ClientConfig>, Box<dyn std::error::Error>> {
-    use rustls::pki_types::CertificateDer;
-    use rustls::{ClientConfig, RootCertStore};
-
-    let ca = std::env::var_os("FAST_POSTGRES_TEST_CA_DER")
-        .expect("set FAST_POSTGRES_TEST_CA_DER to the PostgreSQL fixture's CA certificate");
-    let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(std::fs::read(ca)?))?;
-    let tls = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(tls))
-}
-
-#[cfg(feature = "tokio")]
 fn assert_tokio_transport(
     config: Config,
     expected: (bool, bool),
@@ -147,25 +127,9 @@ fn assert_tokio_transport(
 #[ignore = "requires a PostgreSQL fixture"]
 fn tokio_connections_run_queries_over_tcp_and_unix_sockets()
 -> Result<(), Box<dyn std::error::Error>> {
-    let port = std::env::var("FAST_POSTGRES_TEST_PORT")?.parse()?;
-    let config = Config {
-        endpoint: Endpoint::Tcp {
-            host: "127.0.0.1".into(),
-            port,
-            tls: None,
-        },
-        startup: startup_config(),
-    };
-    assert_tokio_transport(config, (false, false))?;
+    assert_tokio_transport(transport::config(), (false, false))?;
     #[cfg(unix)]
-    if let Some(dir) = std::env::var_os("FAST_POSTGRES_TEST_UNIX") {
-        let config = Config {
-            endpoint: Endpoint::Unix {
-                directory: dir.into(),
-                port,
-            },
-            startup: startup_config(),
-        };
+    if let Some(config) = transport::unix_config() {
         assert_tokio_transport(config, (true, false))?;
     }
     Ok(())
@@ -175,17 +139,7 @@ fn tokio_connections_run_queries_over_tcp_and_unix_sockets()
 #[test]
 #[ignore = "requires a PostgreSQL fixture with TLS enabled"]
 fn tokio_connections_run_queries_over_tls() -> Result<(), Box<dyn std::error::Error>> {
-    let port = std::env::var("FAST_POSTGRES_TEST_PORT")?.parse()?;
-    let config = Config {
-        endpoint: Endpoint::Tcp {
-            host: "127.0.0.1".into(),
-            port,
-            tls: Some(Tls {
-                server_name: "localhost".into(),
-                config: fixture_tls_config()?,
-            }),
-        },
-        startup: startup_config(),
-    };
-    assert_tokio_transport(config, (false, true))
+    let ca = std::env::var_os("FAST_POSTGRES_TEST_CA_DER")
+        .expect("set FAST_POSTGRES_TEST_CA_DER to the PostgreSQL fixture's CA certificate");
+    assert_tokio_transport(transport::tls_config(ca)?, (false, true))
 }

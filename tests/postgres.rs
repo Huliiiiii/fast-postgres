@@ -1,22 +1,25 @@
 #![cfg(feature = "smol")]
 
+mod fixtures;
+#[path = "fixtures/transport.rs"]
+mod transport;
+
 use std::future::Future;
 use std::net::TcpStream;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
 use fast_postgres::error::{DispatchFailure, ExecuteError, RequestError, SubmitError};
 use fast_postgres::params::{Array, Bytea, Int4, Nullable, ParameterType, Text};
 use fast_postgres::postgres_types::{Format, IsNull};
-use fast_postgres::{
-    Config, DecodeErrorKind, Endpoint, Pool, PrepareError, QueryError, StartupConfig, Tls,
-    TransactionError, blocking,
-};
+use fast_postgres::{DecodeErrorKind, Pool, PrepareError, QueryError, TransactionError, blocking};
 use futures_util::TryStreamExt;
 use smol::future::or;
 use smol::{Timer, block_on};
+
+use fixtures::{fixture_port, startup_config};
+use transport::config;
 
 async fn timeout<T>(duration: Duration, future: impl Future<Output = T>) -> Option<T> {
     or(async { Some(future.await) }, async {
@@ -26,53 +29,54 @@ async fn timeout<T>(duration: Duration, future: impl Future<Output = T>) -> Opti
     .await
 }
 
-fn startup_config() -> StartupConfig {
-    StartupConfig {
-        user: "fixture_user".into(),
-        database: "fixture_db".into(),
-        password: None,
-    }
-}
-
-fn fixture_port() -> u16 {
-    std::env::var("FAST_POSTGRES_TEST_PORT")
-        .expect("FAST_POSTGRES_TEST_PORT is required")
-        .parse()
-        .unwrap()
-}
-
-fn connect_blocking() -> Result<blocking::Client<TcpStream>, Box<dyn std::error::Error>> {
-    let socket = TcpStream::connect(("127.0.0.1", fixture_port()))?;
-    Ok(startup_config().connect_blocking_on(socket)?)
-}
-
-fn config() -> Config {
-    Config {
-        endpoint: Endpoint::Tcp {
-            host: "127.0.0.1".into(),
-            port: fixture_port(),
-            tls: None,
-        },
-        startup: startup_config(),
-    }
-}
-
-fn tls_config(port: u16, ca: &str) -> Result<Config, Box<dyn std::error::Error>> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(rustls::pki_types::CertificateDer::from(std::fs::read(ca)?))?;
-    let tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Config {
-        endpoint: Endpoint::Tcp {
-            host: "127.0.0.1".into(),
-            port,
-            tls: Some(Tls {
-                server_name: "localhost".into(),
-                config: Arc::new(tls),
-            }),
-        },
-        startup: startup_config(),
+#[test]
+#[ignore = "requires a PostgreSQL fixture"]
+fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        #[cfg(unix)]
+        if let Some(config) = transport::unix_config() {
+            let client = config.connect_smol().await?;
+            assert_eq!(
+                client
+                    .query::<()>("SELECT 1::int4", ())
+                    .decode_with(|row| row.try_get::<i32>(0))
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?,
+                [1]
+            );
+        }
+        if let Some(ca) = std::env::var_os("FAST_POSTGRES_TEST_CA_DER") {
+            let client = transport::tls_config(ca)?.connect_smol().await?;
+            assert_eq!(
+                client
+                    .query::<()>(
+                        "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                        (),
+                    )
+                    .decode_with(|row| row.try_get::<bool>(0))
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?,
+                [true]
+            );
+        }
+        if std::env::var_os("FAST_POSTGRES_TEST_SCRAM").is_some() {
+            let mut config = transport::config();
+            config.startup.user = "fixture_scram".into();
+            config.startup.password = Some("fixture-password".into());
+            let client = config.connect_smol().await?;
+            assert_eq!(
+                client
+                    .query::<()>("SELECT current_user", ())
+                    .decode_with(|row| row.try_get::<String>(0))
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?,
+                ["fixture_scram"]
+            );
+        }
+        Ok(())
     })
 }
 
@@ -277,319 +281,6 @@ fn query_and_execute_preserve_optional_row_counts() -> Result<(), Box<dyn std::e
 
 #[test]
 #[ignore = "requires a PostgreSQL fixture"]
-fn a_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
--> Result<(), Box<dyn std::error::Error>> {
-    block_on(async {
-        let client = config().connect_smol().await?;
-        client.execute::<()>("BEGIN", ()).await?;
-        let statement = client.prepare::<()>("SELECT 42::int4").await?;
-        let rows = client
-            .query_prepared(&statement, ())
-            .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        assert_eq!(rows, [42]);
-        drop(statement);
-
-        let error = client.execute::<()>("SELECT 1 / 0", ()).await;
-        assert!(matches!(
-            error,
-            Err(ExecuteError::Request(RequestError::Database(error))) if error.code() == "22012"
-        ));
-        let error = client.prepare::<()>("SELECT 1").await;
-        assert!(matches!(
-            error,
-            Err(PrepareError::Request(RequestError::Database(error))) if error.code() == "25P02"
-        ));
-
-        client.execute::<()>("ROLLBACK", ()).await?;
-        let rows = client
-            .query::<()>("SELECT 43::int4", ())
-            .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        assert_eq!(rows, [43]);
-        Ok(())
-    })
-}
-
-#[test]
-#[ignore = "requires a PostgreSQL fixture"]
-fn a_blocking_client_can_reuse_a_statement_after_dropping_or_discarding_rows()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut client = connect_blocking()?;
-    let statement = client.prepare::<(Int4,)>("SELECT generate_series(1, $1)")?;
-
-    let mut rows = client
-        .query_prepared(&statement, (10000,))
-        .decode_as::<(Int4,)>()?;
-    assert_eq!(rows.next().transpose()?, Some((1,)));
-    drop(rows);
-
-    let mut rows = client
-        .query_prepared(&statement, (2000,))
-        .decode_with(|row| row.try_get::<String>(0))?;
-    assert!(
-        matches!(rows.next(), Some(Err(QueryError::Decode(error))) if error.kind() == DecodeErrorKind::TypeMismatch)
-    );
-    assert!(rows.next().is_none());
-    assert_eq!(rows.discard()?, Some(2000));
-
-    let mut rows = client
-        .query_prepared(&statement, (3,))
-        .decode_with(|row| row.try_get::<i32>(0))?;
-    assert_eq!(rows.by_ref().collect::<Result<Vec<_>, _>>()?, [1, 2, 3]);
-    assert_eq!(rows.rows_affected(), Some(3));
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires a PostgreSQL fixture"]
-fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut client = connect_blocking()?;
-    client.execute::<()>("BEGIN", ())?;
-    let statement = client.prepare::<()>("SELECT 42::int4, NULL::text")?;
-    let rows = client
-        .query_prepared(&statement, ())
-        .decode_as::<(Int4,)>()?
-        .collect_all()?;
-    assert_eq!(rows, [(42,)]);
-    drop(statement);
-
-    let error = client.execute::<()>("SELECT 1 / 0", ());
-    assert!(matches!(
-        error,
-        Err(ExecuteError::Request(RequestError::Database(error))) if error.code() == "22012"
-    ));
-    let error = client.prepare::<()>("SELECT 1");
-    assert!(matches!(
-        error,
-        Err(PrepareError::Request(RequestError::Database(error))) if error.code() == "25P02"
-    ));
-
-    client.execute::<()>("ROLLBACK", ())?;
-    let rows = client
-        .query::<()>("SELECT 43::int4, NULL::text", ())
-        .decode_as::<(Int4,)>()?
-        .collect_all()?;
-    assert_eq!(rows, [(43,)]);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires a PostgreSQL fixture"]
-fn nested_rollback_preserves_outer_transaction_and_failed_commit_is_rejected()
--> Result<(), Box<dyn std::error::Error>> {
-    block_on(async {
-        let mut client = config().connect_smol().await?;
-        client
-            .execute::<()>("CREATE TEMP TABLE txn_test (value int4)", ())
-            .await?;
-        let mut tx = client.transaction().await?;
-        tx.execute::<()>("INSERT INTO txn_test VALUES (1)", ())
-            .await?;
-        let nested = tx.transaction().await?;
-        nested
-            .execute::<()>("INSERT INTO txn_test VALUES (2)", ())
-            .await?;
-        nested.rollback().await?;
-        tx.commit().await?;
-        let rows = client
-            .query::<()>("SELECT value FROM txn_test", ())
-            .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        assert_eq!(rows, [1]);
-        let mut tx = client.transaction().await?;
-        assert!(matches!(
-            tx.execute::<()>("SELECT 1 / 0", ()).await,
-            Err(ExecuteError::Request(RequestError::Database(_)))
-        ));
-        assert!(matches!(
-            tx.transaction().await,
-            Err(RequestError::Database(error)) if error.code() == "25P02"
-        ));
-        assert!(matches!(
-            tx.commit().await,
-            Err(TransactionError::RolledBack)
-        ));
-        Ok(())
-    })
-}
-
-#[test]
-#[ignore = "requires a PostgreSQL fixture"]
-fn pool_return_cleans_session_before_reuse() -> Result<(), Box<dyn std::error::Error>> {
-    block_on(async {
-        let pool = Pool::new(config(), NonZeroUsize::MIN);
-        let lease = pool.acquire().await?;
-        let pids = lease
-            .query::<()>("SELECT pg_backend_pid()", ())
-            .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        let pid = pids[0];
-        lease
-            .execute::<()>("CREATE TEMP TABLE pool_temp (value int4)", ())
-            .await?;
-        lease
-            .execute::<()>("SET application_name = 'dirty'", ())
-            .await?;
-        lease
-            .execute::<()>("SELECT pg_advisory_lock(712345)", ())
-            .await?;
-        let statement = lease.prepare::<()>("SELECT 1::int4").await?;
-        drop(lease);
-        let lease = timeout(Duration::from_secs(5), pool.acquire())
-            .await
-            .unwrap()?;
-        let rows = lease
-            .query::<()>(
-                "SELECT pg_backend_pid(), current_setting('application_name'), to_regclass('pg_temp.pool_temp') IS NULL, NOT EXISTS (SELECT 1 FROM pg_prepared_statements), NOT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory')",
-                (),
-            )
-            .decode_with(|row| {
-                Ok((
-                    row.try_get::<i32>(0)?,
-                    row.try_get::<String>(1)?,
-                    [row.try_get::<bool>(2)?, row.try_get::<bool>(3)?, row.try_get::<bool>(4)?],
-                ))
-            })
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        let (reused_pid, application_name, clean) = &rows[0];
-        assert_eq!(*reused_pid, pid);
-        assert_ne!(application_name, "dirty");
-        assert_eq!(*clean, [true; 3]);
-        assert!(matches!(
-            lease.execute_prepared(&statement, ()).await,
-            Err(ExecuteError::Submission(SubmitError::StatementOutsideLease))
-        ));
-        Ok(())
-    })
-}
-
-#[test]
-#[ignore = "requires a PostgreSQL fixture with the fixture_latin1 database"]
-fn a_latin1_database_uses_utf8_and_the_pool_replaces_a_session_that_switches_encoding()
--> Result<(), Box<dyn std::error::Error>> {
-    block_on(async {
-        let mut config = config();
-        config.startup.database = "fixture_latin1".into();
-        let pool = Pool::new(config, NonZeroUsize::MIN);
-        let lease = pool.acquire().await?;
-        let rows = lease
-            .query::<()>(
-                "SELECT pg_backend_pid(), current_setting('server_encoding'), current_setting('client_encoding'), 'é' AS \"café\"",
-                (),
-            )
-            .decode_with(|row| {
-                assert_eq!(row.columns()[3].name(), "café");
-                Ok((
-                    row.try_get::<i32>(0)?,
-                    row.try_get::<String>(1)?,
-                    row.try_get::<String>(2)?,
-                    row.try_get::<String>(3)?,
-                ))
-            })
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        let (old_pid, server_encoding, client_encoding, text) = &rows[0];
-        assert_eq!(server_encoding, "LATIN1");
-        assert_eq!(client_encoding, "UTF8");
-        assert_eq!(text, "é");
-
-        let result = lease
-            .execute::<()>("SET client_encoding TO 'LATIN1'", ())
-            .await;
-        assert!(matches!(
-            result,
-            Err(ExecuteError::Request(RequestError::OutcomeUnknown(_)))
-        ));
-        drop(lease);
-
-        let fresh = timeout(Duration::from_secs(5), pool.acquire())
-            .await
-            .unwrap()?;
-        let rows = fresh
-            .query::<()>("SELECT pg_backend_pid()", ())
-            .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        assert_ne!(rows[0], *old_pid);
-        Ok(())
-    })
-}
-
-#[test]
-#[ignore = "requires a PostgreSQL fixture"]
-fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error>> {
-    block_on(async {
-        let port = fixture_port();
-        #[cfg(unix)]
-        if let Ok(dir) = std::env::var("FAST_POSTGRES_TEST_UNIX") {
-            let config = Config {
-                endpoint: Endpoint::Unix {
-                    directory: dir.into(),
-                    port,
-                },
-                startup: startup_config(),
-            };
-            let client = config.connect_smol().await?;
-            assert_eq!(
-                client
-                    .query::<()>("SELECT 1::int4", ())
-                    .decode_with(|row| row.try_get::<i32>(0))
-                    .await?
-                    .try_collect::<Vec<_>>()
-                    .await?,
-                [1]
-            );
-        }
-        if let Ok(ca) = std::env::var("FAST_POSTGRES_TEST_CA_DER") {
-            let client = tls_config(port, &ca)?.connect_smol().await?;
-            assert_eq!(
-                client
-                    .query::<()>(
-                        "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
-                        (),
-                    )
-                    .decode_with(|row| row.try_get::<bool>(0))
-                    .await?
-                    .try_collect::<Vec<_>>()
-                    .await?,
-                [true]
-            );
-        }
-        if std::env::var_os("FAST_POSTGRES_TEST_SCRAM").is_some() {
-            let mut config = config();
-            config.startup.user = "fixture_scram".into();
-            config.startup.password = Some("fixture-password".into());
-            let client = config.connect_smol().await?;
-            assert_eq!(
-                client
-                    .query::<()>("SELECT current_user", ())
-                    .decode_with(|row| row.try_get::<String>(0))
-                    .await?
-                    .try_collect::<Vec<_>>()
-                    .await?,
-                ["fixture_scram"]
-            );
-        }
-        Ok(())
-    })
-}
-
-#[test]
-#[ignore = "requires a PostgreSQL fixture"]
 fn queries_accept_large_bytea_parameters_and_deliver_the_following_row()
 -> Result<(), Box<dyn std::error::Error>> {
     let large_payload: Vec<_> = (0..64 * 1024 * 1024)
@@ -655,6 +346,114 @@ fn the_connection_remains_usable_after_large_diagnostics() -> Result<(), Box<dyn
         Ok(())
     }))
     .expect("large diagnostics must be handled within the deadline")
+}
+
+#[test]
+#[ignore = "requires a PostgreSQL fixture"]
+fn a_dropped_stream_allows_a_followup_query() -> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let client = config().connect_smol().await?;
+        let mut rows = client
+            .query::<()>("SELECT generate_series(1, 100)::int4", ())
+            .decode_with(|row| row.try_get::<i32>(0))
+            .await?;
+        assert!(rows.try_next().await?.is_some());
+        drop(rows);
+        let rows = timeout(Duration::from_secs(5), async {
+            client
+                .query::<()>("SELECT 43::int4", ())
+                .decode_with(|row| row.try_get::<i32>(0))
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        })
+        .await
+        .unwrap()?;
+        assert_eq!(rows, [43]);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a PostgreSQL fixture"]
+fn a_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let client = config().connect_smol().await?;
+        client.execute::<()>("BEGIN", ()).await?;
+        let statement = client.prepare::<()>("SELECT 42::int4").await?;
+        let rows = client
+            .query_prepared(&statement, ())
+            .decode_with(|row| row.try_get::<i32>(0))
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(rows, [42]);
+        drop(statement);
+
+        let error = client.execute::<()>("SELECT 1 / 0", ()).await;
+        assert!(matches!(
+            error,
+            Err(ExecuteError::Request(RequestError::Database(error))) if error.code() == "22012"
+        ));
+        let error = client.prepare::<()>("SELECT 1").await;
+        assert!(matches!(
+            error,
+            Err(PrepareError::Request(RequestError::Database(error))) if error.code() == "25P02"
+        ));
+
+        client.execute::<()>("ROLLBACK", ()).await?;
+        let rows = client
+            .query::<()>("SELECT 43::int4", ())
+            .decode_with(|row| row.try_get::<i32>(0))
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(rows, [43]);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a PostgreSQL fixture"]
+fn nested_rollback_preserves_outer_transaction_and_failed_commit_is_rejected()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let mut client = config().connect_smol().await?;
+        client
+            .execute::<()>("CREATE TEMP TABLE txn_test (value int4)", ())
+            .await?;
+        let mut tx = client.transaction().await?;
+        tx.execute::<()>("INSERT INTO txn_test VALUES (1)", ())
+            .await?;
+        let nested = tx.transaction().await?;
+        nested
+            .execute::<()>("INSERT INTO txn_test VALUES (2)", ())
+            .await?;
+        nested.rollback().await?;
+        tx.commit().await?;
+        let rows = client
+            .query::<()>("SELECT value FROM txn_test", ())
+            .decode_with(|row| row.try_get::<i32>(0))
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(rows, [1]);
+        let mut tx = client.transaction().await?;
+        assert!(matches!(
+            tx.execute::<()>("SELECT 1 / 0", ()).await,
+            Err(ExecuteError::Request(RequestError::Database(_)))
+        ));
+        assert!(matches!(
+            tx.transaction().await,
+            Err(RequestError::Database(error)) if error.code() == "25P02"
+        ));
+        assert!(matches!(
+            tx.commit().await,
+            Err(TransactionError::RolledBack)
+        ));
+        Ok(())
+    })
 }
 
 #[test]
@@ -800,26 +599,177 @@ fn concurrent_inserts_preserve_results_and_transaction_semantics()
 
 #[test]
 #[ignore = "requires a PostgreSQL fixture"]
-fn a_dropped_stream_allows_a_followup_query() -> Result<(), Box<dyn std::error::Error>> {
+fn pool_return_cleans_session_before_reuse() -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
-        let client = config().connect_smol().await?;
-        let mut rows = client
-            .query::<()>("SELECT generate_series(1, 100)::int4", ())
+        let pool = Pool::new(config(), NonZeroUsize::MIN);
+        let lease = pool.acquire().await?;
+        let pids = lease
+            .query::<()>("SELECT pg_backend_pid()", ())
             .decode_with(|row| row.try_get::<i32>(0))
+            .await?
+            .try_collect::<Vec<_>>()
             .await?;
-        assert!(rows.try_next().await?.is_some());
-        drop(rows);
-        let rows = timeout(Duration::from_secs(5), async {
-            client
-                .query::<()>("SELECT 43::int4", ())
-                .decode_with(|row| row.try_get::<i32>(0))
-                .await?
-                .try_collect::<Vec<_>>()
-                .await
-        })
-        .await
-        .unwrap()?;
-        assert_eq!(rows, [43]);
+        let pid = pids[0];
+        lease
+            .execute::<()>("CREATE TEMP TABLE pool_temp (value int4)", ())
+            .await?;
+        lease
+            .execute::<()>("SET application_name = 'dirty'", ())
+            .await?;
+        lease
+            .execute::<()>("SELECT pg_advisory_lock(712345)", ())
+            .await?;
+        let statement = lease.prepare::<()>("SELECT 1::int4").await?;
+        drop(lease);
+        let lease = timeout(Duration::from_secs(5), pool.acquire())
+            .await
+            .unwrap()?;
+        let rows = lease
+            .query::<()>(
+                "SELECT pg_backend_pid(), current_setting('application_name'), to_regclass('pg_temp.pool_temp') IS NULL, NOT EXISTS (SELECT 1 FROM pg_prepared_statements), NOT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory')",
+                (),
+            )
+            .decode_with(|row| {
+                Ok((
+                    row.try_get::<i32>(0)?,
+                    row.try_get::<String>(1)?,
+                    [row.try_get::<bool>(2)?, row.try_get::<bool>(3)?, row.try_get::<bool>(4)?],
+                ))
+            })
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let (reused_pid, application_name, clean) = &rows[0];
+        assert_eq!(*reused_pid, pid);
+        assert_ne!(application_name, "dirty");
+        assert_eq!(*clean, [true; 3]);
+        assert!(matches!(
+            lease.execute_prepared(&statement, ()).await,
+            Err(ExecuteError::Submission(SubmitError::StatementOutsideLease))
+        ));
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "requires a PostgreSQL fixture with the fixture_latin1 database"]
+fn a_latin1_database_uses_utf8_and_the_pool_replaces_a_session_that_switches_encoding()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let mut config = config();
+        config.startup.database = "fixture_latin1".into();
+        let pool = Pool::new(config, NonZeroUsize::MIN);
+        let lease = pool.acquire().await?;
+        let rows = lease
+            .query::<()>(
+                "SELECT pg_backend_pid(), current_setting('server_encoding'), current_setting('client_encoding'), 'é' AS \"café\"",
+                (),
+            )
+            .decode_with(|row| {
+                assert_eq!(row.columns()[3].name(), "café");
+                Ok((
+                    row.try_get::<i32>(0)?,
+                    row.try_get::<String>(1)?,
+                    row.try_get::<String>(2)?,
+                    row.try_get::<String>(3)?,
+                ))
+            })
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let (old_pid, server_encoding, client_encoding, text) = &rows[0];
+        assert_eq!(server_encoding, "LATIN1");
+        assert_eq!(client_encoding, "UTF8");
+        assert_eq!(text, "é");
+
+        let result = lease
+            .execute::<()>("SET client_encoding TO 'LATIN1'", ())
+            .await;
+        assert!(matches!(
+            result,
+            Err(ExecuteError::Request(RequestError::OutcomeUnknown(_)))
+        ));
+        drop(lease);
+
+        let fresh = timeout(Duration::from_secs(5), pool.acquire())
+            .await
+            .unwrap()?;
+        let rows = fresh
+            .query::<()>("SELECT pg_backend_pid()", ())
+            .decode_with(|row| row.try_get::<i32>(0))
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_ne!(rows[0], *old_pid);
+        Ok(())
+    })
+}
+
+fn connect_blocking() -> Result<blocking::Client<TcpStream>, Box<dyn std::error::Error>> {
+    let socket = TcpStream::connect(("127.0.0.1", fixture_port()))?;
+    Ok(startup_config().connect_blocking_on(socket)?)
+}
+
+#[test]
+#[ignore = "requires a PostgreSQL fixture"]
+fn a_blocking_client_can_reuse_a_statement_after_dropping_or_discarding_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut client = connect_blocking()?;
+    let statement = client.prepare::<(Int4,)>("SELECT generate_series(1, $1)")?;
+
+    let mut rows = client
+        .query_prepared(&statement, (10000,))
+        .decode_as::<(Int4,)>()?;
+    assert_eq!(rows.next().transpose()?, Some((1,)));
+    drop(rows);
+
+    let mut rows = client
+        .query_prepared(&statement, (2000,))
+        .decode_with(|row| row.try_get::<String>(0))?;
+    assert!(
+        matches!(rows.next(), Some(Err(QueryError::Decode(error))) if error.kind() == DecodeErrorKind::TypeMismatch)
+    );
+    assert!(rows.next().is_none());
+    assert_eq!(rows.discard()?, Some(2000));
+
+    let mut rows = client
+        .query_prepared(&statement, (3,))
+        .decode_with(|row| row.try_get::<i32>(0))?;
+    assert_eq!(rows.by_ref().collect::<Result<Vec<_>, _>>()?, [1, 2, 3]);
+    assert_eq!(rows.rows_affected(), Some(3));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a PostgreSQL fixture"]
+fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut client = connect_blocking()?;
+    client.execute::<()>("BEGIN", ())?;
+    let statement = client.prepare::<()>("SELECT 42::int4, NULL::text")?;
+    let rows = client
+        .query_prepared(&statement, ())
+        .decode_as::<(Int4,)>()?
+        .collect_all()?;
+    assert_eq!(rows, [(42,)]);
+    drop(statement);
+
+    let error = client.execute::<()>("SELECT 1 / 0", ());
+    assert!(matches!(
+        error,
+        Err(ExecuteError::Request(RequestError::Database(error))) if error.code() == "22012"
+    ));
+    let error = client.prepare::<()>("SELECT 1");
+    assert!(matches!(
+        error,
+        Err(PrepareError::Request(RequestError::Database(error))) if error.code() == "25P02"
+    ));
+
+    client.execute::<()>("ROLLBACK", ())?;
+    let rows = client
+        .query::<()>("SELECT 43::int4, NULL::text", ())
+        .decode_as::<(Int4,)>()?
+        .collect_all()?;
+    assert_eq!(rows, [(43,)]);
+    Ok(())
 }

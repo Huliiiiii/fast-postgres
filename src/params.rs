@@ -1,3 +1,9 @@
+mod array;
+#[cfg(feature = "jiff")]
+mod jiff;
+#[cfg(test)]
+mod tests;
+
 use std::error::Error;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -6,10 +12,6 @@ use bytes::BytesMut;
 use postgres_types::{Format, IsNull, ToSql, Type};
 
 use crate::wire;
-
-mod array;
-#[cfg(feature = "jiff")]
-mod jiff;
 
 mod sealed {
     use std::num::NonZeroU32;
@@ -109,19 +111,6 @@ impl<T: ArrayType> ParameterType for Array<T> {
     }
 }
 
-#[cfg(test)]
-fn assert_builtin_type_mapping<T: TypeRepr + ParameterType>()
-where
-    T::Value<'static>: ToSql,
-{
-    use postgres_types::FromSql;
-
-    let pg_type = T::PG_TYPE_REF;
-    assert_eq!(<T as ParameterType>::OID.get(), pg_type.oid());
-    assert!(<T::Value<'static> as ToSql>::accepts(pg_type));
-    assert!(<T::Output as FromSql>::accepts(pg_type));
-}
-
 #[cfg(feature = "simd-utf8")]
 #[inline]
 fn decode_text(index: usize, raw: Option<&[u8]>) -> Result<String, wire::DecodeError> {
@@ -182,112 +171,112 @@ macro_rules! builtin_types {
                     $size_hint
                 }
             }
-
-            #[cfg(test)]
-            pastey::paste! {
-                #[test]
-                fn [<mapping_ $marker:snake>]() {
-                    assert_builtin_type_mapping::<$marker>();
-                    assert_builtin_type_mapping::<Array<$marker>>();
-                }
-            }
         )+
     };
 }
 
-builtin_types! {
-    Bool {
-        pg_type: BOOL,
-        oid: 16,
-        input: bool,
-        output: bool,
-        size_hint: |_| 1,
-    }
-    Int2 {
-        pg_type: INT2,
-        oid: 21,
-        input: i16,
-        output: i16,
-        size_hint: |_| 2,
-    }
-    Int4 {
-        pg_type: INT4,
-        oid: 23,
-        input: i32,
-        output: i32,
-        size_hint: |_| 4,
-    }
-    Int8 {
-        pg_type: INT8,
-        oid: 20,
-        input: i64,
-        output: i64,
-        size_hint: |_| 8,
-    }
-    Float4 {
-        pg_type: FLOAT4,
-        oid: 700,
-        input: f32,
-        output: f32,
-        size_hint: |_| 4,
-    }
-    Float8 {
-        pg_type: FLOAT8,
-        oid: 701,
-        input: f64,
-        output: f64,
-        size_hint: |_| 8,
-    }
-    Text {
-        pg_type: TEXT,
-        oid: 25,
-        input: &'a str,
-        output: String,
-        size_hint: |value| value.len(),
-        #[cfg(feature = "simd-utf8")]
-        decode: decode_text,
-    }
-    Bytea {
-        pg_type: BYTEA,
-        oid: 17,
-        input: &'a [u8],
-        output: Vec<u8>,
-        size_hint: |value| value.len(),
-    }
+macro_rules! for_each_builtin_type {
+    ($define:ident) => {
+        $define! {
+            Bool {
+                pg_type: BOOL,
+                oid: 16,
+                input: bool,
+                output: bool,
+                size_hint: |_| 1,
+            }
+            Int2 {
+                pg_type: INT2,
+                oid: 21,
+                input: i16,
+                output: i16,
+                size_hint: |_| 2,
+            }
+            Int4 {
+                pg_type: INT4,
+                oid: 23,
+                input: i32,
+                output: i32,
+                size_hint: |_| 4,
+            }
+            Int8 {
+                pg_type: INT8,
+                oid: 20,
+                input: i64,
+                output: i64,
+                size_hint: |_| 8,
+            }
+            Float4 {
+                pg_type: FLOAT4,
+                oid: 700,
+                input: f32,
+                output: f32,
+                size_hint: |_| 4,
+            }
+            Float8 {
+                pg_type: FLOAT8,
+                oid: 701,
+                input: f64,
+                output: f64,
+                size_hint: |_| 8,
+            }
+            Text {
+                pg_type: TEXT,
+                oid: 25,
+                input: &'a str,
+                output: String,
+                size_hint: |value| value.len(),
+                #[cfg(feature = "simd-utf8")]
+                decode: decode_text,
+            }
+            Bytea {
+                pg_type: BYTEA,
+                oid: 17,
+                input: &'a [u8],
+                output: Vec<u8>,
+                size_hint: |value| value.len(),
+            }
+        }
+
+        #[cfg(feature = "jiff")]
+        $define! {
+            Date {
+                pg_type: DATE,
+                oid: 1082,
+                input: ::jiff::civil::Date,
+                output: ::jiff::civil::Date,
+                size_hint: |_| 4,
+            }
+            Time {
+                pg_type: TIME,
+                oid: 1083,
+                input: ::jiff::civil::Time,
+                output: ::jiff::civil::Time,
+                size_hint: |_| 8,
+            }
+            Timestamp {
+                pg_type: TIMESTAMP,
+                oid: 1114,
+                input: ::jiff::civil::DateTime,
+                output: ::jiff::civil::DateTime,
+                size_hint: |_| 8,
+            }
+            Timestamptz {
+                pg_type: TIMESTAMPTZ,
+                oid: 1184,
+                input: ::jiff::Timestamp,
+                output: ::jiff::Timestamp,
+                size_hint: |_| 8,
+                decode: jiff::decode_timestamptz,
+            }
+        }
+    };
 }
 
-#[cfg(feature = "jiff")]
-builtin_types! {
-    Date {
-        pg_type: DATE,
-        oid: 1082,
-        input: ::jiff::civil::Date,
-        output: ::jiff::civil::Date,
-        size_hint: |_| 4,
-    }
-    Time {
-        pg_type: TIME,
-        oid: 1083,
-        input: ::jiff::civil::Time,
-        output: ::jiff::civil::Time,
-        size_hint: |_| 8,
-    }
-    Timestamp {
-        pg_type: TIMESTAMP,
-        oid: 1114,
-        input: ::jiff::civil::DateTime,
-        output: ::jiff::civil::DateTime,
-        size_hint: |_| 8,
-    }
-    Timestamptz {
-        pg_type: TIMESTAMPTZ,
-        oid: 1184,
-        input: ::jiff::Timestamp,
-        output: ::jiff::Timestamp,
-        size_hint: |_| 8,
-        decode: jiff::decode_timestamptz,
-    }
-}
+#[cfg(test)]
+use for_each_builtin_type;
+
+for_each_builtin_type!(builtin_types);
 
 /// A marker type for an optional value.
 pub struct Nullable<T>(PhantomData<fn() -> T>);
