@@ -827,8 +827,8 @@ fn write_parse_message(
     param_types: impl ExactSizeIterator<Item = u32>,
     buffer: &mut BytesMut,
 ) -> Result<(), SubmitError> {
-    let count = u16::try_from(param_types.len())
-        .expect("parameter tuples should contain at most 21 parameters");
+    let count =
+        u16::try_from(param_types.len()).expect("the parameter count should fit in a 16-bit field");
     check_parse_length(name.len(), sql.len(), count)?;
     frontend::parse(name, sql, param_types, buffer).map_err(|_| SubmitError::SqlContainsNul)
 }
