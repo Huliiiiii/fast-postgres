@@ -1,11 +1,11 @@
 [package]
-name = "fast-postgres"
+name = "tinypg"
 version = "0.1.0"
 edition = "2024"
 
 [features]
 default = ["simd-utf8"]
-derive = ["dep:fast-postgres-derive"]
+derive = ["dep:tinypg-derive"]
 jiff = ["dep:jiff", "postgres-types/with-jiff-1"]
 simd-utf8 = ["dep:simdutf8"]
 smol = ["dep:iri-string", "dep:percent-encoding", "dep:smol"]
@@ -24,7 +24,6 @@ tokio = ["dep:iri-string", "dep:percent-encoding", "dep:tokio", "dep:tokio-util"
 asyncband = { version = "0.8", features = ["mpsc", "semaphore"] }
 bytes = "1"
 const-oid = { version = "0.10.3", features = ["db"], optional = true }
-fast-postgres-derive = { version = "0.1.0", path = "derive", optional = true }
 # TODO: Switch request completion back to asyncband when its receiver-disconnection API is released.
 # Then remeasure waker registrations and request performance through the driver.
 # https://github.com/apache/asyncband/pull/491
@@ -44,6 +43,7 @@ simdutf8 = { version = "0.1.5", optional = true }
 smol = { version = "2", optional = true }
 spki = { version = "0.8.1", optional = true }
 thiserror = "2"
+tinypg-derive = { version = "0.1.0", path = "derive", optional = true }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "time"], optional = true }
 tokio-util = { version = "0.7.20", default-features = false, features = ["compat"], optional = true }
 webpki-roots = { version = "1.0.12", optional = true }

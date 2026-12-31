@@ -2,11 +2,11 @@
 use std::io::{Read, Write};
 use std::time::Instant;
 
-use fast_postgres::StartupConfig;
-#[cfg(feature = "diesel-sync")]
-use fast_postgres::blocking;
-use fast_postgres::params::{Bool, Int4};
 use futures_util::TryStreamExt;
+use tinypg::StartupConfig;
+#[cfg(feature = "diesel-sync")]
+use tinypg::blocking;
+use tinypg::params::{Bool, Int4};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -29,7 +29,7 @@ fn startup_config(database: &Database) -> StartupConfig {
     }
 }
 
-async fn connect(database: &Database) -> BenchResult<fast_postgres::Client> {
+async fn connect(database: &Database) -> BenchResult<tinypg::Client> {
     let config = startup_config(database);
     let sleep_until = |deadline: Instant| tokio::time::sleep_until(deadline.into());
 
@@ -50,10 +50,7 @@ async fn connect(database: &Database) -> BenchResult<fast_postgres::Client> {
 
 async fn prepare<Q: ReadQuery>(
     database: &Database,
-) -> (
-    fast_postgres::Client,
-    fast_postgres::Statement<(Int4, Int4)>,
-) {
+) -> (tinypg::Client, tinypg::Statement<(Int4, Int4)>) {
     let client = connect(database).await.unwrap();
     let mut rows = client
         .query(CHECK_TRANSPORT, ())
@@ -63,15 +60,15 @@ async fn prepare<Q: ReadQuery>(
         .unwrap();
     let (unix_socket,) = rows.try_next().await.unwrap().unwrap();
     rows.discard().await.unwrap();
-    assert_transport(database, "fast-postgres", unix_socket);
+    assert_transport(database, "tinypg", unix_socket);
     client.execute(FORCE_GENERIC_PLAN, ()).await.unwrap();
     let statement = client.prepare::<(Int4, Int4)>(Q::SQL).await.unwrap();
     (client, statement)
 }
 
 pub(super) fn benchmark_async<Q: ReadQuery>(workload: &mut Workload<'_>, database: &Database) {
-    workload.async_case(database, "stream/fast-postgres", stream_decode_as::<Q>);
-    workload.async_case(database, "collect/fast-postgres", collect_decode_as::<Q>);
+    workload.async_case(database, "stream/tinypg", stream_decode_as::<Q>);
+    workload.async_case(database, "collect/tinypg", collect_decode_as::<Q>);
 }
 
 async fn stream_decode_as<Q: ReadQuery>(
@@ -83,7 +80,7 @@ async fn stream_decode_as<Q: ReadQuery>(
     measure_stream!(Q, count, row_count, async |parameter, consume| {
         let mut rows = client
             .query_prepared(&statement, (parameter[0], parameter[1]))
-            .decode_as::<Q::FastTypes>()
+            .decode_as::<Q::TinyPgTypes>()
             .submit()
             .await
             .unwrap();
@@ -102,7 +99,7 @@ async fn collect_decode_as<Q: ReadQuery>(
     measure_collect_all!(Q, count, row_count, async |parameter| {
         client
             .query_prepared(&statement, (parameter[0], parameter[1]))
-            .decode_as::<Q::FastTypes>()
+            .decode_as::<Q::TinyPgTypes>()
             .collect_all()
             .await
             .unwrap()
@@ -118,7 +115,7 @@ fn connect_blocking_on<S: Read + Write>(database: &Database, socket: S) -> block
         .decode_as::<(Bool,)>()
         .collect_all()
         .unwrap();
-    assert_transport(database, "fast-postgres-blocking", unix_socket[0].0);
+    assert_transport(database, "tinypg-blocking", unix_socket[0].0);
     client.execute(FORCE_GENERIC_PLAN, ()).unwrap();
     client
 }
@@ -134,12 +131,12 @@ fn benchmark_sync_on<Q: ReadQuery, S: Read + Write>(
         let statement = client.prepare::<(Int4, Int4)>(Q::SQL).unwrap();
         (client, statement)
     };
-    workload.case("stream/fast-postgres-blocking", |row_count, count| {
+    workload.case("stream/tinypg-blocking", |row_count, count| {
         let (mut client, statement) = prepare();
         measure_stream!(Q, count, row_count, |parameter, consume| {
             let rows = client
                 .query_prepared(&statement, (parameter[0], parameter[1]))
-                .decode_as::<Q::FastTypes>()
+                .decode_as::<Q::TinyPgTypes>()
                 .submit()
                 .unwrap();
             for row in rows {
@@ -147,12 +144,12 @@ fn benchmark_sync_on<Q: ReadQuery, S: Read + Write>(
             }
         })
     });
-    workload.case("collect/fast-postgres-blocking", |row_count, count| {
+    workload.case("collect/tinypg-blocking", |row_count, count| {
         let (mut client, statement) = prepare();
         measure_collect_all_sync::<Q, Q::Row>(count, row_count, |parameter| {
             client
                 .query_prepared(&statement, (parameter[0], parameter[1]))
-                .decode_as::<Q::FastTypes>()
+                .decode_as::<Q::TinyPgTypes>()
                 .collect_all()
                 .unwrap()
         })

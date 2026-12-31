@@ -2,9 +2,9 @@
 source: src/tests.rs
 expression: "prettyplease::unparse(&syn::parse2(actual).unwrap())"
 ---
-impl<T> ::fast_postgres::DecodeRow for User<T>
+impl<T> ::tinypg::DecodeRow for User<T>
 where
-    (T, String): ::fast_postgres::RowTypes<Values = (T, String)>,
+    (T, String): ::tinypg::RowTypes<Values = (T, String)>,
 {
     type Columns = (T, String);
     type Output = Self;

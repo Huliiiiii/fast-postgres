@@ -41,9 +41,9 @@ pub(super) struct Args {
     /// Benchmark suite.
     #[arg(value_enum, default_value = "queries")]
     suite: Suite,
-    /// PostgreSQL connection URL. Overrides FAST_POSTGRES_BENCH_URL.
+    /// PostgreSQL connection URL. Overrides TINYPG_BENCH_URL.
     ///
-    /// Without --url, --socket, or FAST_POSTGRES_BENCH_URL, starts or reuses the
+    /// Without --url, --socket, or TINYPG_BENCH_URL, starts or reuses the
     /// local benchmark cluster. With --socket, the default URL is
     /// postgresql:///postgres. Omit query strings and fragments.
     #[arg(long)]
@@ -67,10 +67,10 @@ pub(super) struct Args {
     case: Vec<String>,
     /// Select a driver by name. Repeat to compare multiple drivers.
     ///
-    /// The queries suite supports fast-postgres, tokio-postgres, xitca-postgres,
+    /// The queries suite supports tinypg, tokio-postgres, xitca-postgres,
     /// zero-postgres, sqlx and diesel-async.
     ///
-    /// The sync suite supports fast-postgres-blocking, postgres, xitca-postgres-sync,
+    /// The sync suite supports tinypg-blocking, postgres, xitca-postgres-sync,
     /// zero-postgres-sync, diesel and libpq.
     #[arg(long)]
     driver: Vec<String>,
@@ -86,14 +86,9 @@ pub(super) struct Args {
 
 impl Args {
     async fn configure_connection(&mut self, root: &Path) -> Result<Option<u64>> {
-        if self.url.is_some()
-            || self.socket.is_some()
-            || env::var_os("FAST_POSTGRES_BENCH_URL").is_some()
+        if self.url.is_some() || self.socket.is_some() || env::var_os("TINYPG_BENCH_URL").is_some()
         {
-            ensure!(
-                !self.unix,
-                "--unix requires FAST_POSTGRES_BENCH_URL to be unset"
-            );
+            ensure!(!self.unix, "--unix requires TINYPG_BENCH_URL to be unset");
             return Ok(None);
         }
 
@@ -349,8 +344,8 @@ pub(super) async fn run(mut args: Args) -> Result<()> {
     let binary = build(root, feature).await?;
     let listing = capture(
         Command::new(&binary)
-            .env_remove("FAST_POSTGRES_BENCH_URL")
-            .env_remove("FAST_POSTGRES_BENCH_SOCKET")
+            .env_remove("TINYPG_BENCH_URL")
+            .env_remove("TINYPG_BENCH_SOCKET")
             .args(["list", suite]),
         "list postgres benchmark cases",
     )
@@ -376,7 +371,7 @@ pub(super) async fn run(mut args: Args) -> Result<()> {
     let client_cpus = configure_client_affinity(server_cpu.is_some()).await?;
     let mut prepare = args.harness_command(&binary);
     if let Some(cpu) = server_cpu {
-        prepare.env("FAST_POSTGRES_BENCH_LOCAL_CPU", cpu.to_string());
+        prepare.env("TINYPG_BENCH_LOCAL_CPU", cpu.to_string());
     }
     let settings = capture(
         prepare.arg("prepare"),

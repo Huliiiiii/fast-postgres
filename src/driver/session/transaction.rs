@@ -26,10 +26,10 @@ enum SavepointCommand {
 impl SavepointCommand {
     fn message(self, id: u64) -> Bytes {
         let (prefix, suffix) = match self {
-            Self::Create => ("SAVEPOINT fp_", None),
-            Self::Release => ("RELEASE SAVEPOINT fp_", None),
+            Self::Create => ("SAVEPOINT tp_", None),
+            Self::Release => ("RELEASE SAVEPOINT tp_", None),
             Self::RollbackAndRelease => {
-                ("ROLLBACK TO SAVEPOINT fp_", Some("; RELEASE SAVEPOINT fp_"))
+                ("ROLLBACK TO SAVEPOINT tp_", Some("; RELEASE SAVEPOINT tp_"))
             }
         };
 

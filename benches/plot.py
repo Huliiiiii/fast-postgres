@@ -30,13 +30,13 @@ PLOTS = BENCHES / "plots"
 RUNTIME_LABELS = {"queries": "Tokio", "sync": "Sync"}
 MODE_LABELS = {"stream": "Stream", "collect": "Collect"}
 DRIVER_LABELS = {
-    "fast-postgres": "fast-postgres",
+    "tinypg": "tinypg",
     "zero-postgres": "zero-postgres",
     "xitca-postgres": "xitca-postgres",
     "tokio-postgres": "tokio-postgres",
     "diesel-async": "diesel-async",
     "sqlx": "SQLx",
-    "fast-postgres-blocking": "fast-postgres",
+    "tinypg-blocking": "tinypg",
     "zero-postgres-sync": "zero-postgres",
     "xitca-postgres-sync": "xitca-postgres",
     "postgres": "postgres",
@@ -46,13 +46,13 @@ DRIVER_LABELS = {
 # Rust allocation counts exclude allocations made inside libpq.
 LIBPQ_DRIVERS = {"diesel", "libpq"}
 DRIVER_COLORS = {
-    "fast-postgres": "#006bc4",
+    "tinypg": "#006bc4",
     "zero-postgres": "#087d64",
     "xitca-postgres": "#6a42a5",
     "tokio-postgres": "#a94608",
     "diesel-async": "#4c5a6d",
     "sqlx": "#a62f54",
-    "fast-postgres-blocking": "#006bc4",
+    "tinypg-blocking": "#006bc4",
     "zero-postgres-sync": "#087d64",
     "xitca-postgres-sync": "#6a42a5",
     "postgres": "#a94608",
@@ -315,6 +315,10 @@ def plot_latency(plot, path):
 
 
 def read_run(path):
+    legacy_drivers = {
+        "fast-postgres": "tinypg",
+        "fast-postgres-blocking": "tinypg-blocking",
+    }
     metadata = json.loads(path.with_name("metadata.json").read_text())
     args = metadata["arguments"]
     suite, transport = args["suite"], args["transport"]
@@ -326,7 +330,8 @@ def read_run(path):
         raise ValueError("expected a nonempty benchmark run")
     cases = {}
     for case, drivers in defaults.items():
-        if not drivers or not set(drivers) <= DRIVER_LABELS.keys():
+        drivers = {legacy_drivers.get(driver, driver) for driver in drivers}
+        if not drivers or not drivers <= DRIVER_LABELS.keys():
             raise ValueError(f"missing drivers or unknown plot labels for {case}")
         cases[case] = {driver: {} for driver in DRIVER_LABELS if driver in drivers}
 
@@ -354,6 +359,7 @@ def read_run(path):
             case, driver, number, position, started, *cpu, instructions, allocations, requested = row[:-sample_count]
             if case not in cases:
                 continue
+            driver = legacy_drivers.get(driver, driver)
             number, position = unsigned(number), unsigned(position)
             drivers = cases[case]
             if driver not in drivers or number not in rounds or number in drivers[driver]:

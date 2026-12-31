@@ -410,8 +410,8 @@ pub trait ParameterTypes: sealed::Sealed + 'static {
 /// To specify the PostgreSQL type of a single parameter, call [`ParameterType::bind`] on its marker.
 ///
 /// ```no_run
-/// use fast_postgres::params::{Nullable, Text};
-/// use fast_postgres::{Client, QueryError};
+/// use tinypg::params::{Nullable, Text};
+/// use tinypg::{Client, QueryError};
 ///
 /// async fn query(client: &Client) -> Result<(), QueryError> {
 ///     let ids = [1, 2, 3];

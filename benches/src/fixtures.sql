@@ -1,6 +1,6 @@
-CREATE SCHEMA fast_postgres_bench;
+CREATE SCHEMA tinypg_bench;
 
-CREATE TABLE fast_postgres_bench.mixed (
+CREATE TABLE tinypg_bench.mixed (
     position integer PRIMARY KEY,
     number_a integer NOT NULL,
     text_a text NOT NULL,
@@ -22,8 +22,8 @@ CREATE TABLE fast_postgres_bench.mixed (
     bytes_b bytea NOT NULL
 );
 
-CREATE TABLE fast_postgres_bench.wide_text (
+CREATE TABLE tinypg_bench.wide_text (
     position integer PRIMARY KEY,
     description text NOT NULL
 );
-ALTER TABLE fast_postgres_bench.wide_text ALTER COLUMN description SET STORAGE PLAIN;
+ALTER TABLE tinypg_bench.wide_text ALTER COLUMN description SET STORAGE PLAIN;

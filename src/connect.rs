@@ -326,7 +326,7 @@ impl StartupConfig {
     /// # Connecting with smol
     ///
     /// ```no_run
-    /// use fast_postgres::StartupConfig;
+    /// use tinypg::StartupConfig;
     /// use smol::{Timer, net::TcpStream};
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {

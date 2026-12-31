@@ -68,7 +68,7 @@ impl Client {
     /// Builds a query.
     ///
     /// ```no_run
-    /// use fast_postgres::{Client, QueryError};
+    /// use tinypg::{Client, QueryError};
     ///
     /// async fn query(client: &Client) -> Result<(), QueryError> {
     ///     let rows = client
@@ -91,8 +91,8 @@ impl Client {
     /// Builds a query.
     ///
     /// ```no_run
-    /// use fast_postgres::params::{Int8, Nullable};
-    /// use fast_postgres::{Client, QueryError};
+    /// use tinypg::params::{Int8, Nullable};
+    /// use tinypg::{Client, QueryError};
     ///
     /// async fn query(client: &Client) -> Result<(), QueryError> {
     ///     let rows = client
@@ -141,7 +141,7 @@ impl Client {
     /// Builds a query from a prepared statement.
     ///
     /// ```no_run
-    /// use fast_postgres::{Client, params::{Int4, Nullable, Text}};
+    /// use tinypg::{Client, params::{Int4, Nullable, Text}};
     /// use futures_util::TryStreamExt;
     ///
     /// async fn query(client: &Client) -> Result<(), Box<dyn std::error::Error>> {

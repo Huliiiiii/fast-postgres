@@ -7,13 +7,13 @@ use std::pin::pin;
 use async_io::Async;
 use asyncband::{mpsc, oneshot};
 use bytes::{BufMut, BytesMut};
-use fast_postgres::error::RequestError;
-use fast_postgres::params::Int4;
-use fast_postgres::postgres_types::Type;
-use fast_postgres::{DecodeError, QueryError};
 use futures_util::FutureExt;
 use futures_util::io::AsyncWriteExt;
 use futures_util::stream::StreamExt;
+use tinypg::error::RequestError;
+use tinypg::params::Int4;
+use tinypg::postgres_types::Type;
+use tinypg::{DecodeError, QueryError};
 
 use super::{
     Peer, append_backend_frame, connect, int4_row, listener, run_with_drivers, run_with_peer,

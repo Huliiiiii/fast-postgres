@@ -21,11 +21,11 @@ pub use connect::{Config, Endpoint};
 pub use connect::{ConnectError, StartupConfig};
 pub use driver::Driver;
 pub use error::{ExecuteError, RequestError, SubmitError};
-#[cfg(feature = "derive")]
-pub use fast_postgres_derive::DecodeRow;
 pub use pool::{Lease, Pool};
 pub use postgres_types;
 pub use row_types::{DecodeRow, RowTypes};
 #[cfg(feature = "simd-utf8")]
 pub use simd_text::SimdText;
+#[cfg(feature = "derive")]
+pub use tinypg_derive::DecodeRow;
 pub use wire::{ColumnMeta, DecodeError, DecodeErrorKind, Row};

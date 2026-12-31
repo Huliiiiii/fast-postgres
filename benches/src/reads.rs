@@ -1,8 +1,8 @@
 #[cfg(any(feature = "diesel-async", feature = "diesel-sync"))]
 use diesel::sql_types;
-use fast_postgres::{RowTypes, params};
 use jiff::{Timestamp, civil::Date};
 use sqlx::Row as _;
+use tinypg::{RowTypes, params};
 use zero_postgres::conversion::FromRow;
 
 #[cfg(any(feature = "diesel-async", feature = "diesel-sync"))]
@@ -47,7 +47,7 @@ pub(super) trait ReadQuery: Sized + 'static {
     type Row: Send + Unpin + 'static;
     type ZeroRow: Send + Into<Self::Row> + for<'a> FromRow<'a>;
 
-    type FastTypes: RowTypes<Values = Self::Row>;
+    type TinyPgTypes: RowTypes<Values = Self::Row>;
     #[cfg(any(feature = "diesel-async", feature = "diesel-sync"))]
     type SqlType;
 
@@ -111,7 +111,7 @@ macro_rules! read_query {
             type Row = $row;
             type ZeroRow = $zero;
 
-            type FastTypes = ($(params::$sql_type $(<params::$inner_type>)?,)+);
+            type TinyPgTypes = ($(params::$sql_type $(<params::$inner_type>)?,)+);
             #[cfg(any(feature = "diesel-async", feature = "diesel-sync"))]
             type SqlType = ($(sql_types::$sql_type $(<sql_types::$inner_type>)?,)+);
 
@@ -161,7 +161,7 @@ read_query!(
     MixedRows, "mixed_rows", MixedRow, MixedRow,
     fixtures::mixed_row,
     "SELECT number_a, text_a, date_a, small_a, nullable_a, timestamp_a, flag_a, float_a, bytes_a
-         FROM fast_postgres_bench.mixed WHERE position BETWEEN ",
+         FROM tinypg_bench.mixed WHERE position BETWEEN ",
     0 => Int4, 1 => Text, 2 => Date, 3 => Int2, 4 => Nullable<Int8>, 5 => Timestamptz,
     6 => Bool, 7 => Float8, 8 => Bytea,
 );
@@ -171,7 +171,7 @@ read_query!(
     fixtures::double_mixed_row,
     "SELECT number_a, text_a, date_a, small_a, nullable_a, timestamp_a, flag_a, float_a, bytes_a,
             number_b, text_b, date_b, small_b, nullable_b, timestamp_b, flag_b, float_b, bytes_b
-         FROM fast_postgres_bench.mixed WHERE position BETWEEN ",
+         FROM tinypg_bench.mixed WHERE position BETWEEN ",
     0 => Int4, 1 => Text, 2 => Date, 3 => Int2, 4 => Nullable<Int8>, 5 => Timestamptz,
     6 => Bool, 7 => Float8, 8 => Bytea,
     9 => Int4, 10 => Text, 11 => Date, 12 => Int2, 13 => Nullable<Int8>, 14 => Timestamptz,
@@ -181,6 +181,6 @@ read_query!(
 read_query!(
     WideText, "wide_text", WideTextRow, WideTextRow,
     fixtures::wide_text_row,
-    "SELECT description FROM fast_postgres_bench.wide_text WHERE position BETWEEN ",
+    "SELECT description FROM tinypg_bench.wide_text WHERE position BETWEEN ",
     0 => Text,
 );

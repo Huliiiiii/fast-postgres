@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use async_io::{Async, Timer};
-#[cfg(feature = "tokio")]
-use fast_postgres::Config;
-use fast_postgres::Pool;
 use futures_executor::block_on;
+#[cfg(feature = "tokio")]
+use tinypg::Config;
+use tinypg::Pool;
 
 use fixtures::{fixture_port, startup_config};
 
@@ -131,7 +131,7 @@ fn tokio_connections_run_queries_over_tcp_and_unix_sockets()
 #[test]
 #[ignore = "requires a PostgreSQL fixture with TLS enabled"]
 fn tokio_connections_run_queries_over_tls() -> Result<(), Box<dyn std::error::Error>> {
-    let ca = std::env::var_os("FAST_POSTGRES_TEST_CA_DER")
-        .expect("set FAST_POSTGRES_TEST_CA_DER to the PostgreSQL fixture's CA certificate");
+    let ca = std::env::var_os("TINYPG_TEST_CA_DER")
+        .expect("set TINYPG_TEST_CA_DER to the PostgreSQL fixture's CA certificate");
     assert_tokio_transport(transport::tls_config(ca)?, (false, true))
 }

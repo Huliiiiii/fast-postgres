@@ -13,7 +13,7 @@ mod tests;
 #[proc_macro_derive(DecodeRow)]
 pub fn derive_decode_row(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    let postgres = match crate_name("fast-postgres") {
+    let postgres = match crate_name("tinypg") {
         Ok(FoundCrate::Itself) => quote!(crate),
         Ok(FoundCrate::Name(name)) => {
             let ident = format_ident!("{name}");

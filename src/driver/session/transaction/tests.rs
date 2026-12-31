@@ -9,6 +9,6 @@ fn committing_a_savepoint_encodes_a_release_for_its_scope() {
 
     assert_eq!(
         transaction.finish_message(1, FinishCommand::ReleaseSavepoint),
-        simple_query("RELEASE SAVEPOINT fp_42")
+        simple_query("RELEASE SAVEPOINT tp_42")
     );
 }

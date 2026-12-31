@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use fast_postgres::{Config, Endpoint};
+use tinypg::{Config, Endpoint};
 
 #[test]
 fn url_preserves_escaped_delimiters_in_each_component() {
@@ -90,7 +90,7 @@ fn system_root_option_is_rejected_before_opening_a_local_file() {
 #[cfg(feature = "tls")]
 #[test]
 fn urls_default_to_verified_tls_and_honor_channel_binding_policy() {
-    use fast_postgres::ChannelBinding;
+    use tinypg::ChannelBinding;
 
     for (url, policy) in [
         ("postgresql://app@db.example", ChannelBinding::Prefer),

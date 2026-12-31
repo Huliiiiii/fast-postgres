@@ -26,7 +26,7 @@ pub(super) async fn prepare(
         .await?;
     let exists = transaction
         .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'fast_postgres_bench')",
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'tinypg_bench')",
             &[],
         )
         .await?
@@ -38,9 +38,7 @@ pub(super) async fn prepare(
             .await?;
         populate(&transaction).await?;
         transaction
-            .batch_execute(
-                "ANALYZE fast_postgres_bench.mixed; ANALYZE fast_postgres_bench.wide_text",
-            )
+            .batch_execute("ANALYZE tinypg_bench.mixed; ANALYZE tinypg_bench.wide_text")
             .await?;
     }
     transaction.commit().await?;
@@ -49,7 +47,7 @@ pub(super) async fn prepare(
 
 async fn populate(transaction: &Transaction<'_>) -> crate::database::BenchResult<()> {
     let sink = transaction
-        .copy_in("COPY fast_postgres_bench.mixed FROM STDIN BINARY")
+        .copy_in("COPY tinypg_bench.mixed FROM STDIN BINARY")
         .await?;
     let group = [
         Type::INT4,
@@ -77,7 +75,7 @@ async fn populate(transaction: &Transaction<'_>) -> crate::database::BenchResult
     writer.finish().await?;
 
     let sink = transaction
-        .copy_in("COPY fast_postgres_bench.wide_text FROM STDIN BINARY")
+        .copy_in("COPY tinypg_bench.wide_text FROM STDIN BINARY")
         .await?;
     let mut writer = std::pin::pin!(BinaryCopyInWriter::new(sink, &[Type::INT4, Type::TEXT]));
     for position in 1..=ROW_COUNT {

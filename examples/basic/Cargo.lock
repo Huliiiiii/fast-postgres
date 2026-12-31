@@ -305,32 +305,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
 
 [[package]]
-name = "fast-postgres"
-version = "0.1.0"
-dependencies = [
- "asyncband",
- "bytes",
- "futures-channel",
- "futures-util",
- "iri-string",
- "itoa",
- "percent-encoding",
- "postgres-protocol",
- "postgres-types",
- "simdutf8",
- "smol",
- "thiserror",
-]
-
-[[package]]
-name = "fast-postgres-basic-example"
-version = "0.0.0"
-dependencies = [
- "fast-postgres",
- "smol",
-]
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -694,6 +668,32 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "tinypg"
+version = "0.1.0"
+dependencies = [
+ "asyncband",
+ "bytes",
+ "futures-channel",
+ "futures-util",
+ "iri-string",
+ "itoa",
+ "percent-encoding",
+ "postgres-protocol",
+ "postgres-types",
+ "simdutf8",
+ "smol",
+ "thiserror",
+]
+
+[[package]]
+name = "tinypg-basic-example"
+version = "0.0.0"
+dependencies = [
+ "smol",
+ "tinypg",
 ]
 
 [[package]]

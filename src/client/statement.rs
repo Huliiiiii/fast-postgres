@@ -39,7 +39,7 @@ pub(crate) struct NamedStatement {
 
 impl NamedStatement {
     pub(super) fn new(handle: &driver::DriverHandle, lease_generation: u64) -> Self {
-        const PREFIX: &str = "fast_postgres_";
+        const PREFIX: &str = "tinypg_";
         let mut digits = itoa::Buffer::new();
         let id = digits.format(handle.next_id());
         let mut name = String::with_capacity(PREFIX.len() + id.len());

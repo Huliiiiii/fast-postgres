@@ -1,4 +1,4 @@
-use fast_postgres::StartupConfig;
+use tinypg::StartupConfig;
 
 pub fn startup_config() -> StartupConfig {
     StartupConfig {
@@ -10,8 +10,8 @@ pub fn startup_config() -> StartupConfig {
 }
 
 pub fn fixture_port() -> u16 {
-    std::env::var("FAST_POSTGRES_TEST_PORT")
-        .expect("FAST_POSTGRES_TEST_PORT is required")
+    std::env::var("TINYPG_TEST_PORT")
+        .expect("TINYPG_TEST_PORT is required")
         .parse()
         .unwrap()
 }

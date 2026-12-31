@@ -1,4 +1,4 @@
-use fast_postgres::{Config, Endpoint};
+use tinypg::{Config, Endpoint};
 
 use crate::fixtures::{fixture_port, startup_config};
 
@@ -16,7 +16,7 @@ pub fn config() -> Config {
 
 #[cfg(unix)]
 pub fn unix_config() -> Option<Config> {
-    let directory = std::env::var_os("FAST_POSTGRES_TEST_UNIX")?;
+    let directory = std::env::var_os("TINYPG_TEST_UNIX")?;
     Some(Config {
         connect_timeout: None,
         endpoint: Endpoint::Unix {
@@ -39,8 +39,8 @@ pub fn tls_config(ca: impl AsRef<std::path::Path>) -> Result<Config, Box<dyn std
         endpoint: Endpoint::Tcp {
             host: "127.0.0.1".into(),
             port: fixture_port(),
-            tls: Some(fast_postgres::Tls {
-                channel_binding: fast_postgres::ChannelBinding::Prefer,
+            tls: Some(tinypg::Tls {
+                channel_binding: tinypg::ChannelBinding::Prefer,
                 server_name: "localhost".try_into()?,
                 config: tls.into(),
             }),

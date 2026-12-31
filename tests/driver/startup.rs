@@ -5,12 +5,12 @@ use std::{io, thread};
 use async_io::Async;
 use asyncband::oneshot;
 use bytes::{BufMut, BytesMut};
-use fast_postgres::error::{ExecuteError, ProtocolError, RequestError};
-use fast_postgres::postgres_types::Type;
-use fast_postgres::{ConnectError, StartupConfig};
 use futures_executor::block_on;
 use futures_util::io::AsyncWriteExt;
 use futures_util::stream::StreamExt;
+use tinypg::error::{ExecuteError, ProtocolError, RequestError};
+use tinypg::postgres_types::Type;
+use tinypg::{ConnectError, StartupConfig};
 
 use super::{
     DEADLINE, Peer, append_backend_frame, connect, listener, run_with_drivers, run_with_peer,
@@ -38,7 +38,7 @@ fn a_startup_encoding_failure_preserves_the_encoding_cause() {
 #[test]
 fn startup_times_out_if_the_server_never_sends_ready_for_query() {
     let (address, listener) = listener();
-    let mut config = fast_postgres::Config::from_url(&format!(
+    let mut config = tinypg::Config::from_url(&format!(
         "postgres://user@{address}/database?sslmode=disable"
     ))
     .unwrap();

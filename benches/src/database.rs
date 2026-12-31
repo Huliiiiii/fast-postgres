@@ -21,7 +21,7 @@ pub type BenchResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 fn parse_socket_path(path: &str) -> BenchResult<(&str, u16)> {
     if !path.starts_with('/') {
-        return Err("FAST_POSTGRES_BENCH_SOCKET must be an absolute socket path".into());
+        return Err("TINYPG_BENCH_SOCKET must be an absolute socket path".into());
     }
     let (directory, filename) = path
         .rsplit_once('/')
@@ -51,18 +51,18 @@ pub struct Database {
 
 impl Database {
     pub fn from_env() -> BenchResult<Self> {
-        let socket_path = match env::var("FAST_POSTGRES_BENCH_SOCKET") {
+        let socket_path = match env::var("TINYPG_BENCH_SOCKET") {
             Ok(_) if !cfg!(unix) => {
-                return Err("FAST_POSTGRES_BENCH_SOCKET requires a Unix platform".into());
+                return Err("TINYPG_BENCH_SOCKET requires a Unix platform".into());
             }
             Ok(path) => Some(path),
             Err(env::VarError::NotPresent) => None,
             Err(env::VarError::NotUnicode(_)) => {
-                return Err("FAST_POSTGRES_BENCH_SOCKET must be UTF-8".into());
+                return Err("TINYPG_BENCH_SOCKET must be UTF-8".into());
             }
         };
         let socket = socket_path.as_deref().map(parse_socket_path).transpose()?;
-        let url = match env::var("FAST_POSTGRES_BENCH_URL") {
+        let url = match env::var("TINYPG_BENCH_URL") {
             Ok(url) => url,
             Err(env::VarError::NotPresent) if socket.is_some() => {
                 String::from("postgresql:///postgres")
@@ -184,7 +184,7 @@ impl Database {
 }
 
 pub(super) async fn verify_local_server(client: &tokio_postgres::Client) -> BenchResult<()> {
-    let Some(cpu) = env::var_os("FAST_POSTGRES_BENCH_LOCAL_CPU") else {
+    let Some(cpu) = env::var_os("TINYPG_BENCH_LOCAL_CPU") else {
         return Ok(());
     };
     let cpu = cpu.to_str().ok_or("invalid local CPU")?;

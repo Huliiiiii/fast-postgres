@@ -337,49 +337,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
 
 [[package]]
-name = "fast-postgres"
-version = "0.1.0"
-dependencies = [
- "async-io",
- "asyncband",
- "bytes",
- "const-oid",
- "fast-postgres-derive",
- "futures-channel",
- "futures-executor",
- "futures-rustls",
- "futures-util",
- "insta",
- "iri-string",
- "itoa",
- "jiff",
- "pastey",
- "percent-encoding",
- "pkcs1",
- "postgres-protocol",
- "postgres-types",
- "ring",
- "rustls",
- "simdutf8",
- "smol",
- "spki",
- "thiserror",
- "tokio",
- "tokio-util",
- "webpki-roots",
-]
-
-[[package]]
-name = "fast-postgres-derive"
-version = "0.1.0"
-dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1030,6 +987,49 @@ version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "tinypg"
+version = "0.1.0"
+dependencies = [
+ "async-io",
+ "asyncband",
+ "bytes",
+ "const-oid",
+ "futures-channel",
+ "futures-executor",
+ "futures-rustls",
+ "futures-util",
+ "insta",
+ "iri-string",
+ "itoa",
+ "jiff",
+ "pastey",
+ "percent-encoding",
+ "pkcs1",
+ "postgres-protocol",
+ "postgres-types",
+ "ring",
+ "rustls",
+ "simdutf8",
+ "smol",
+ "spki",
+ "thiserror",
+ "tinypg-derive",
+ "tokio",
+ "tokio-util",
+ "webpki-roots",
+]
+
+[[package]]
+name = "tinypg-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn",

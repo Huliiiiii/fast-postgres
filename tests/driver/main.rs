@@ -15,12 +15,12 @@ use std::time::Duration;
 use async_io::{Async, Timer};
 use asyncband::mpsc::{self, UnboundedSender};
 use bytes::{BufMut, BytesMut};
-use fast_postgres::postgres_types::Type;
-use fast_postgres::{Client, ConnectError, Driver, StartupConfig};
 use futures_executor::block_on;
 use futures_util::future::{Either, select};
 use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures_util::stream::{StreamExt, unfold};
+use tinypg::postgres_types::Type;
+use tinypg::{Client, ConnectError, Driver, StartupConfig};
 
 const DEADLINE: Duration = Duration::from_secs(5);
 

@@ -9,7 +9,7 @@ By default, `cargo x bench` starts or reuses a local PostgreSQL 19 server and le
 
 ### With an existing PostgreSQL database
 
-Set `FAST_POSTGRES_BENCH_URL` to the URL of a dedicated benchmark database.
+Set `TINYPG_BENCH_URL` to the URL of a dedicated benchmark database.
 The Sync suite requires the libpq development package.
 
 ### Run
@@ -54,7 +54,7 @@ type MixedRow = (
 
 ```sql
 SELECT number_a, text_a, date_a, small_a, nullable_a, timestamp_a, flag_a, float_a, bytes_a
-FROM fast_postgres_bench.mixed
+FROM tinypg_bench.mixed
 WHERE position BETWEEN $1 AND $2
 ORDER BY position
 ```
@@ -74,7 +74,7 @@ type DoubleMixedRow = (
 ```sql
 SELECT number_a, text_a, date_a, small_a, nullable_a, timestamp_a, flag_a, float_a, bytes_a,
        number_b, text_b, date_b, small_b, nullable_b, timestamp_b, flag_b, float_b, bytes_b
-FROM fast_postgres_bench.mixed
+FROM tinypg_bench.mixed
 WHERE position BETWEEN $1 AND $2
 ORDER BY position
 ```
@@ -90,7 +90,7 @@ type WideTextRow = (String,);
 
 ```sql
 SELECT description
-FROM fast_postgres_bench.wide_text
+FROM tinypg_bench.wide_text
 WHERE position BETWEEN $1 AND $2
 ORDER BY position
 ```

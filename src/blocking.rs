@@ -198,7 +198,7 @@ impl<S> Drop for DriverGuard<'_, S> {
 /// The iterator borrows the client until it is consumed or dropped.
 ///
 /// ```compile_fail,E0499
-/// use fast_postgres::{blocking::Client, params::Int4};
+/// use tinypg::{blocking::Client, params::Int4};
 ///
 /// fn query(client: &mut Client<std::net::TcpStream>) {
 ///     let mut rows = client.query("SELECT 1", ()).decode_as::<(Int4,)>().submit().unwrap();

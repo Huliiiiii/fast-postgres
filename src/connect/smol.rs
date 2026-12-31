@@ -20,7 +20,7 @@ impl Config {
     /// Returns a connected PostgreSQL client and runs its driver in the background on smol.
     ///
     /// ```no_run
-    /// use fast_postgres::{Client, Config, ConnectError};
+    /// use tinypg::{Client, Config, ConnectError};
     ///
     /// async fn connect_local() -> Result<Client, ConnectError> {
     ///     let config = Config::from_url("postgresql://app@127.0.0.1/mydb?sslmode=disable")?;

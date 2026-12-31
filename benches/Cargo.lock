@@ -392,48 +392,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
 
 [[package]]
-name = "fast-postgres"
-version = "0.1.0"
-dependencies = [
- "asyncband",
- "bytes",
- "futures-channel",
- "futures-util",
- "itoa",
- "jiff",
- "postgres-protocol",
- "postgres-types",
- "simdutf8",
- "thiserror",
-]
-
-[[package]]
-name = "fast-postgres-benchmarks"
-version = "0.0.0"
-dependencies = [
- "diesel",
- "diesel-async",
- "fast-postgres",
- "futures-util",
- "jiff",
- "jiff-diesel",
- "jiff-sqlx",
- "libc",
- "mimalloc",
- "perf-event",
- "postgres",
- "pq-sys",
- "rand",
- "sqlx",
- "tokio",
- "tokio-postgres",
- "tokio-util",
- "winapi",
- "xitca-postgres",
- "zero-postgres",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1460,6 +1418,48 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tinypg"
+version = "0.1.0"
+dependencies = [
+ "asyncband",
+ "bytes",
+ "futures-channel",
+ "futures-util",
+ "itoa",
+ "jiff",
+ "postgres-protocol",
+ "postgres-types",
+ "simdutf8",
+ "thiserror",
+]
+
+[[package]]
+name = "tinypg-benchmarks"
+version = "0.0.0"
+dependencies = [
+ "diesel",
+ "diesel-async",
+ "futures-util",
+ "jiff",
+ "jiff-diesel",
+ "jiff-sqlx",
+ "libc",
+ "mimalloc",
+ "perf-event",
+ "postgres",
+ "pq-sys",
+ "rand",
+ "sqlx",
+ "tinypg",
+ "tokio",
+ "tokio-postgres",
+ "tokio-util",
+ "winapi",
+ "xitca-postgres",
+ "zero-postgres",
 ]
 
 [[package]]

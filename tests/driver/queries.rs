@@ -7,13 +7,13 @@ use std::thread;
 
 use asyncband::mpsc;
 use bytes::{Buf, BufMut, BytesMut};
-use fast_postgres::error::{ExecuteError, ProtocolError, RequestError, SubmitError};
-use fast_postgres::params::{Int4, Nullable, ParameterType, Text};
-use fast_postgres::postgres_types::{Format, IsNull, Kind, Type, WasNull, WrongType};
-use fast_postgres::{DecodeError, DecodeErrorKind, QueryError, blocking};
 use futures_executor::block_on;
 use futures_util::io::AsyncWriteExt;
 use futures_util::stream::StreamExt;
+use tinypg::error::{ExecuteError, ProtocolError, RequestError, SubmitError};
+use tinypg::params::{Int4, Nullable, ParameterType, Text};
+use tinypg::postgres_types::{Format, IsNull, Kind, Type, WasNull, WrongType};
+use tinypg::{DecodeError, DecodeErrorKind, QueryError, blocking};
 
 use super::{
     DEADLINE, Peer, append_backend_frame, int4_row, listener, run_with_peer, startup_config,

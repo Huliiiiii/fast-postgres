@@ -1,9 +1,9 @@
 use std::env;
 use std::error::Error;
 
-use fast_postgres::params::{Bool, Int4, Text};
-use fast_postgres::{Config, Endpoint, StartupConfig};
 use smol::stream::StreamExt;
+use tinypg::params::{Bool, Int4, Text};
+use tinypg::{Config, Endpoint, StartupConfig};
 
 #[allow(unused)]
 #[derive(Debug)]

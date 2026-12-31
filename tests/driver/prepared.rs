@@ -1,11 +1,11 @@
 use std::error::Error as _;
 
 use asyncband::oneshot;
-use fast_postgres::error::{ProtocolError, RequestError};
-use fast_postgres::params::{Int4, Text};
-use fast_postgres::postgres_types::Type;
-use fast_postgres::{DecodeErrorKind, PrepareError, QueryError};
 use futures_util::stream::StreamExt;
+use tinypg::error::{ProtocolError, RequestError};
+use tinypg::params::{Int4, Text};
+use tinypg::postgres_types::Type;
+use tinypg::{DecodeErrorKind, PrepareError, QueryError};
 
 use super::{int4_row, or, run_with_peer};
 

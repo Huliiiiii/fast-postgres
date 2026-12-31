@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use asyncband::mpsc::UnboundedSender;
 use asyncband::oneshot;
-use fast_postgres::error::{DatabaseError, DispatchFailure, ProtocolError, RequestError};
-use fast_postgres::{Driver, Pool, TransactionError};
 use futures_util::io::AsyncWriteExt;
+use tinypg::error::{DatabaseError, DispatchFailure, ProtocolError, RequestError};
+use tinypg::{Driver, Pool, TransactionError};
 
 use super::{
     Peer, append_backend_frame, connect, int4_row, listener, or, run_with_drivers, run_with_peer,

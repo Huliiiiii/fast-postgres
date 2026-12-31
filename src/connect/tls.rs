@@ -21,7 +21,7 @@ use super::{ChannelBinding, ConnectError, ScramBinding, Transport, write_connect
 /// ```no_run
 /// use std::{error::Error, fs, sync::Arc};
 ///
-/// use fast_postgres::{ChannelBinding, Tls};
+/// use tinypg::{ChannelBinding, Tls};
 /// use rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::CertificateDer};
 ///
 /// fn tls() -> Result<Tls, Box<dyn Error>> {

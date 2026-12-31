@@ -51,14 +51,14 @@ impl Args {
     pub(super) fn harness_command(&self, binary: &Path) -> Command {
         let mut command = Command::new(binary);
         command
-            .env_remove("FAST_POSTGRES_BENCH_LOCAL_CPU")
-            .env_remove("FAST_POSTGRES_BENCH_SOCKET")
+            .env_remove("TINYPG_BENCH_LOCAL_CPU")
+            .env_remove("TINYPG_BENCH_SOCKET")
             .env_remove("PGHOSTADDR");
         if let Some(url) = &self.url {
-            command.env("FAST_POSTGRES_BENCH_URL", url);
+            command.env("TINYPG_BENCH_URL", url);
         }
         if let Some(socket) = &self.socket {
-            command.env("FAST_POSTGRES_BENCH_SOCKET", socket);
+            command.env("TINYPG_BENCH_SOCKET", socket);
         }
         command
     }

@@ -70,7 +70,7 @@ impl<'client, 'stmt, 'params, P: ParameterTypes> Query<'client, 'stmt, 'params, 
     /// The column types must match even if the query returns no rows.
     ///
     /// ```no_run
-    /// use fast_postgres::{Client, QueryError};
+    /// use tinypg::{Client, QueryError};
     ///
     /// async fn user_labels(client: &Client) -> Result<Vec<String>, QueryError> {
     ///     client

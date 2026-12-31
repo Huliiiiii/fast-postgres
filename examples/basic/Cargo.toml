@@ -1,5 +1,5 @@
 [package]
-name = "fast-postgres-basic-example"
+name = "tinypg-basic-example"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -7,5 +7,5 @@ publish = false
 [workspace]
 
 [dependencies]
-fast-postgres = { path = "../..", features = ["smol"] }
+tinypg = { path = "../..", features = ["smol"] }
 smol = "2"

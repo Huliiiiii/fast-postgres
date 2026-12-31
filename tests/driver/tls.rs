@@ -4,11 +4,11 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 
 use async_io::Async;
-use fast_postgres::{ChannelBinding, Config, ConnectError, Endpoint, Tls};
 use futures_executor::block_on;
 use futures_rustls::{TlsAcceptor, server::TlsStream};
 use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tinypg::{ChannelBinding, Config, ConnectError, Endpoint, Tls};
 
 use super::{DEADLINE, Peer, listener, startup_config, timeout};
 

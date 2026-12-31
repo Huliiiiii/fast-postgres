@@ -10,15 +10,15 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use bytes::BytesMut;
-#[cfg(feature = "tls")]
-use fast_postgres::Config;
-use fast_postgres::error::{DispatchFailure, ExecuteError, RequestError, SubmitError};
-use fast_postgres::params::{Array, Bytea, Int4, Nullable, ParameterType, Text};
-use fast_postgres::postgres_types::{Format, IsNull};
-use fast_postgres::{DecodeErrorKind, PrepareError, QueryError, TransactionError, blocking};
 use futures_util::TryStreamExt;
 use smol::future::or;
 use smol::{Timer, block_on};
+#[cfg(feature = "tls")]
+use tinypg::Config;
+use tinypg::error::{DispatchFailure, ExecuteError, RequestError, SubmitError};
+use tinypg::params::{Array, Bytea, Int4, Nullable, ParameterType, Text};
+use tinypg::postgres_types::{Format, IsNull};
+use tinypg::{DecodeErrorKind, PrepareError, QueryError, TransactionError, blocking};
 
 use fixtures::{fixture_port, startup_config};
 use transport::config;
@@ -48,7 +48,7 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
             );
         }
         #[cfg(feature = "tls")]
-        if let Some(ca) = std::env::var_os("FAST_POSTGRES_TEST_CA_DER") {
+        if let Some(ca) = std::env::var_os("TINYPG_TEST_CA_DER") {
             let client = transport::tls_config(ca)?.connect_smol().await?;
             assert_eq!(
                 client
@@ -62,7 +62,7 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
                 [true]
             );
         }
-        if std::env::var_os("FAST_POSTGRES_TEST_SCRAM").is_some() {
+        if std::env::var_os("TINYPG_TEST_SCRAM").is_some() {
             let mut config = transport::config();
             config.startup.user = "fixture_scram".into();
             config.startup.password = Some("fixture-password".into());
@@ -87,7 +87,7 @@ fn required_channel_binding_accepts_scram_plus_and_rejects_trust()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
         let port = fixture_port();
-        let ca = std::env::var("FAST_POSTGRES_TEST_CA_PEM")?;
+        let ca = std::env::var("TINYPG_TEST_CA_PEM")?;
         let url = |credentials: &str| {
             Config::from_url(&format!(
                 "postgres://{credentials}@127.0.0.1:{port}/fixture_db?sslrootcert={ca}&channel_binding=require"
