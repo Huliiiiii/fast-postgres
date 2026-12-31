@@ -40,8 +40,7 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
                 client
                     .query("SELECT 1::int4", ())
                     .decode_with(|row| row.try_get::<i32>(0))
-                    .await?
-                    .try_collect::<Vec<_>>()
+                    .collect_all()
                     .await?,
                 [1]
             );
@@ -55,8 +54,7 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
                         (),
                     )
                     .decode_with(|row| row.try_get::<bool>(0))
-                    .await?
-                    .try_collect::<Vec<_>>()
+                    .collect_all()
                     .await?,
                 [true]
             );
@@ -70,8 +68,7 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
                 client
                     .query("SELECT current_user", ())
                     .decode_with(|row| row.try_get::<String>(0))
-                    .await?
-                    .try_collect::<Vec<_>>()
+                    .collect_all()
                     .await?,
                 ["fixture_scram"]
             );
@@ -119,8 +116,7 @@ fn queries_and_prepared_statements_return_typed_values() -> Result<(), Box<dyn s
                 Array<Nullable<Text>>,
                 Nullable<Array<Int4>>,
             )>()
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         insta::assert_compact_debug_snapshot!(
             rows,
@@ -135,16 +131,16 @@ fn queries_and_prepared_statements_return_typed_values() -> Result<(), Box<dyn s
             client
                 .query_prepared(&statement, (41, &text))
                 .decode_as::<(Int4, Nullable<Text>)>()
+                .submit()
                 .await?
         };
-        let rows = rows.try_collect::<Vec<_>>().await?;
+        let rows = rows.collect_all().await?;
         insta::assert_compact_debug_snapshot!(rows, @r#"[(42, Some("value")), (43, None)]"#);
 
         let rows = client
             .query("SELECT n, NULL::text FROM generate_series(1, 2) n", ())
             .decode_as::<()>()
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         assert_eq!(rows, [(), ()]);
         Ok(())
@@ -168,8 +164,7 @@ fn fetch_uses_the_current_columns_when_prepared_before_the_cursor_exists()
                 assert_eq!(row.columns()[0].name(), "value");
                 row.try_get::<i32>(0)
             })
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         assert_eq!(rows, [2]);
 
@@ -187,14 +182,14 @@ fn fetch_uses_the_current_columns_when_prepared_before_the_cursor_exists()
                 assert_eq!(row.columns()[1].name(), "increased_number");
                 Ok((row.try_get::<i32>(0)?, row.try_get::<i32>(1)?))
             })
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         assert_eq!(rows, [(3, 13), (4, 14)]);
 
         let mut rows = tx
             .query_prepared(&statement, ())
             .decode_as::<(Int4, Int4)>()
+            .submit()
             .await?;
         assert!(rows.try_next().await?.is_none());
         assert_eq!(rows.rows_affected(), Some(0));
@@ -203,6 +198,7 @@ fn fetch_uses_the_current_columns_when_prepared_before_the_cursor_exists()
         let mut rows = tx
             .query_prepared(&statement, ())
             .decode_as::<(Int4, Int4, Int4)>()
+            .submit()
             .await?;
         assert!(matches!(
             rows.try_next().await,
@@ -231,8 +227,7 @@ fn prepare_rejects_undeclared_parameters_and_the_connection_remains_usable()
         let rows = client
             .query_prepared(&statement, (42,))
             .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         assert_eq!(rows, [42]);
         Ok(())
@@ -258,12 +253,12 @@ fn query_and_execute_preserve_optional_row_counts() -> Result<(), Box<dyn std::e
                 "{sql}"
             );
 
-            let rows = client.query(sql, ()).decode_with(|_| Ok(())).await?;
-            assert_eq!(rows.discard().await?, expected, "{sql}");
+            assert_eq!(client.query(sql, ()).discard().await?, expected, "{sql}");
 
             let mut rows = client
                 .query_prepared(&statement, ())
                 .decode_as::<()>()
+                .submit()
                 .await?;
             while rows.try_next().await?.is_some() {}
             assert_eq!(rows.rows_affected(), expected, "{sql}");
@@ -288,7 +283,6 @@ fn queries_accept_large_bytea_parameters_and_deliver_the_following_row()
         let rows = client
             .query_prepared(&statement, (&payload,))
             .decode_with(|row| row.try_get::<i32>(0))
-            .await?
             .collect_all()
             .await?;
         assert_eq!(rows, [i32::try_from(payload.len())?]);
@@ -298,8 +292,7 @@ fn queries_accept_large_bytea_parameters_and_deliver_the_following_row()
         let rows = client
             .query_typed::<(Bytea,)>(sql, (&large_payload,))
             .decode_with(|row| row.try_get::<&[u8]>(0).map(<[u8]>::to_vec))
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         assert!(rows == [large_payload, vec![1]]);
         Ok(())
@@ -349,6 +342,7 @@ fn a_dropped_stream_allows_a_followup_query() -> Result<(), Box<dyn std::error::
         let mut rows = client
             .query("SELECT generate_series(1, 100)::int4", ())
             .decode_with(|row| row.try_get::<i32>(0))
+            .submit()
             .await?;
         assert!(rows.try_next().await?.is_some());
         drop(rows);
@@ -356,8 +350,7 @@ fn a_dropped_stream_allows_a_followup_query() -> Result<(), Box<dyn std::error::
             client
                 .query("SELECT 43::int4", ())
                 .decode_with(|row| row.try_get::<i32>(0))
-                .await?
-                .try_collect::<Vec<_>>()
+                .collect_all()
                 .await
         })
         .await
@@ -378,8 +371,7 @@ fn a_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
         let rows = client
             .query_prepared(&statement, ())
             .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         assert_eq!(rows, [42]);
         drop(statement);
@@ -399,8 +391,7 @@ fn a_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
         let rows = client
             .query("SELECT 43::int4", ())
             .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         assert_eq!(rows, [43]);
         Ok(())
@@ -427,8 +418,7 @@ fn nested_rollback_preserves_outer_transaction_and_failed_commit_is_rejected()
         let rows = client
             .query("SELECT value FROM txn_test", ())
             .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         assert_eq!(rows, [1]);
         let mut tx = client.transaction().await?;
@@ -475,8 +465,7 @@ fn failed_child_commit_releases_locks_and_parent_remains_usable()
                 let rows = observer
                     .query("SELECT pg_try_advisory_lock(712346)", ())
                     .decode_with(|row| row.try_get::<bool>(0))
-                    .await?
-                    .try_collect::<Vec<_>>()
+                    .collect_all()
                     .await?;
                 if rows[0] {
                     return Ok::<(), QueryError>(());
@@ -493,8 +482,7 @@ fn failed_child_commit_releases_locks_and_parent_remains_usable()
             parent
                 .query("SELECT 1::int4", ())
                 .decode_with(|row| row.try_get::<i32>(0))
-                .await?
-                .try_collect::<Vec<_>>()
+                .collect_all()
                 .await?,
             [1]
         );
@@ -527,8 +515,7 @@ fn deferred_constraint_errors_are_reported_at_commit_and_connection_recovers()
             client
                 .query("SELECT count(*)::int4 FROM child_fk", ())
                 .decode_with(|row| row.try_get::<i32>(0))
-                .await?
-                .try_collect::<Vec<_>>()
+                .collect_all()
                 .await?,
             [0]
         );
@@ -578,8 +565,7 @@ fn concurrent_inserts_preserve_results_and_transaction_semantics()
         let rows = client
             .query("SELECT value FROM concurrent_inserts ORDER BY value", ())
             .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         assert_eq!(rows, [1, 2]);
         Ok(())
@@ -595,8 +581,7 @@ fn pool_return_cleans_session_before_reuse() -> Result<(), Box<dyn std::error::E
         let pids = lease
             .query("SELECT pg_backend_pid()", ())
             .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         let pid = pids[0];
         lease
@@ -621,8 +606,7 @@ fn pool_return_cleans_session_before_reuse() -> Result<(), Box<dyn std::error::E
                     [row.try_get::<bool>(2)?, row.try_get::<bool>(3)?, row.try_get::<bool>(4)?],
                 ))
             })
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         let (reused_pid, application_name, clean) = &rows[0];
         assert_eq!(*reused_pid, pid);
@@ -659,8 +643,7 @@ fn a_latin1_database_uses_utf8_and_the_pool_replaces_a_session_that_switches_enc
                     row.try_get::<String>(3)?,
                 ))
             })
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         let (old_pid, server_encoding, client_encoding, text) = &rows[0];
         assert_eq!(server_encoding, "LATIN1");
@@ -680,8 +663,7 @@ fn a_latin1_database_uses_utf8_and_the_pool_replaces_a_session_that_switches_enc
         let rows = fresh
             .query("SELECT pg_backend_pid()", ())
             .decode_with(|row| row.try_get::<i32>(0))
-            .await?
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await?;
         assert_ne!(rows[0], *old_pid);
         Ok(())
@@ -702,13 +684,15 @@ fn a_blocking_client_can_reuse_a_statement_after_dropping_or_discarding_rows()
 
     let mut rows = client
         .query_prepared(&statement, (10000,))
-        .decode_as::<(Int4,)>()?;
+        .decode_as::<(Int4,)>()
+        .submit()?;
     assert_eq!(rows.next().transpose()?, Some((1,)));
     drop(rows);
 
     let mut rows = client
         .query_prepared(&statement, (2000,))
-        .decode_with(|row| row.try_get::<String>(0))?;
+        .decode_with(|row| row.try_get::<String>(0))
+        .submit()?;
     assert!(
         matches!(rows.next(), Some(Err(QueryError::Decode(error))) if error.kind() == DecodeErrorKind::TypeMismatch)
     );
@@ -717,7 +701,8 @@ fn a_blocking_client_can_reuse_a_statement_after_dropping_or_discarding_rows()
 
     let mut rows = client
         .query_prepared(&statement, (3,))
-        .decode_with(|row| row.try_get::<i32>(0))?;
+        .decode_with(|row| row.try_get::<i32>(0))
+        .submit()?;
     assert_eq!(rows.by_ref().collect::<Result<Vec<_>, _>>()?, [1, 2, 3]);
     assert_eq!(rows.rows_affected(), Some(3));
     Ok(())
@@ -732,7 +717,7 @@ fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_queryin
     let statement = client.prepare::<()>("SELECT 42::int4, NULL::text")?;
     let rows = client
         .query_prepared(&statement, ())
-        .decode_as::<(Int4,)>()?
+        .decode_as::<(Int4,)>()
         .collect_all()?;
     assert_eq!(rows, [(42,)]);
     drop(statement);
@@ -751,7 +736,7 @@ fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_queryin
     client.execute("ROLLBACK", ())?;
     let rows = client
         .query("SELECT 43::int4, NULL::text", ())
-        .decode_as::<(Int4,)>()?
+        .decode_as::<(Int4,)>()
         .collect_all()?;
     assert_eq!(rows, [(43,)]);
     Ok(())

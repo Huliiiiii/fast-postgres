@@ -23,6 +23,7 @@ fn prepared_statements_reuse_returning_columns_for_binary_rows() {
                         assert_eq!(row.columns()[0].name(), "value");
                         row.try_get::<i32>(0)
                     })
+                    .submit()
                     .await
                     .unwrap();
                 assert_eq!(rows.next().await.unwrap().unwrap(), expected);
@@ -65,6 +66,7 @@ async |client| {
             let mut rows = client
                 .query_prepared(&statement, ())
                 .decode_as::<(Text,)>()
+                .submit()
                 .await
                 .unwrap();
             assert!(matches!(
@@ -75,6 +77,7 @@ async |client| {
             let mut rows = client
                 .query_prepared(&statement, ())
                 .decode_as::<(Text,)>()
+                .submit()
                 .await
                 .unwrap();
             assert!(matches!(
@@ -87,6 +90,7 @@ async |client| {
             let mut rows = client
                 .query_prepared(&statement, ())
                 .decode_as::<(Text,)>()
+                .submit()
                 .await
                 .unwrap();
             assert!(matches!(
@@ -134,6 +138,7 @@ fn prepared_selects_describe_the_portal_when_prepare_returns_no_columns() {
                 let mut rows = client
                     .query_prepared(&statement, ())
                     .decode_as::<(Int4,)>()
+                    .submit()
                     .await
                     .unwrap();
                 assert_eq!(rows.next().await.unwrap().unwrap(), (1,));
@@ -174,6 +179,7 @@ fn a_prepared_command_with_no_result_columns_returns_an_empty_stream() {
                 .decode_with::<(), _>(|_| {
                     panic!("an UPDATE without RETURNING must not decode a row")
                 })
+                .submit()
                 .await
                 .unwrap();
             assert!(rows.next().await.is_none());

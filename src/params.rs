@@ -419,7 +419,6 @@ pub trait ParameterTypes: sealed::Sealed + 'static {
 ///     let rows = client
 ///         .query("SELECT $1 = ANY($2), $3 IS NULL", params)
 ///         .decode_as::<(bool, bool)>()
-///         .await?
 ///         .collect_all()
 ///         .await?;
 ///     assert_eq!(rows, [(true, true)]);

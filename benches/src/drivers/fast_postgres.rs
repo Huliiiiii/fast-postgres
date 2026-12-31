@@ -57,6 +57,7 @@ async fn prepare<Q: ReadQuery>(
     let mut rows = client
         .query(CHECK_TRANSPORT, ())
         .decode_as::<(Bool,)>()
+        .submit()
         .await
         .unwrap();
     let (unix_socket,) = rows.try_next().await.unwrap().unwrap();
@@ -82,6 +83,7 @@ async fn stream_decode_as<Q: ReadQuery>(
         let mut rows = client
             .query_prepared(&statement, (parameter[0], parameter[1]))
             .decode_as::<Q::FastTypes>()
+            .submit()
             .await
             .unwrap();
         while let Some(row) = rows.try_next().await.unwrap() {
@@ -100,8 +102,6 @@ async fn collect_decode_as<Q: ReadQuery>(
         client
             .query_prepared(&statement, (parameter[0], parameter[1]))
             .decode_as::<Q::FastTypes>()
-            .await
-            .unwrap()
             .collect_all()
             .await
             .unwrap()
@@ -115,7 +115,6 @@ fn connect_blocking_on<S: Read + Write>(database: &Database, socket: S) -> block
     let unix_socket = client
         .query(CHECK_TRANSPORT, ())
         .decode_as::<(Bool,)>()
-        .unwrap()
         .collect_all()
         .unwrap();
     assert_transport(database, "fast-postgres-blocking", unix_socket[0].0);
@@ -140,6 +139,7 @@ fn benchmark_sync_on<Q: ReadQuery, S: Read + Write>(
             let rows = client
                 .query_prepared(&statement, (parameter[0], parameter[1]))
                 .decode_as::<Q::FastTypes>()
+                .submit()
                 .unwrap();
             for row in rows {
                 consume(row.unwrap());
@@ -152,7 +152,6 @@ fn benchmark_sync_on<Q: ReadQuery, S: Read + Write>(
             client
                 .query_prepared(&statement, (parameter[0], parameter[1]))
                 .decode_as::<Q::FastTypes>()
-                .unwrap()
                 .collect_all()
                 .unwrap()
         })

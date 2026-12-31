@@ -1,12 +1,10 @@
-mod query;
 mod rows;
 mod scope;
 mod statement;
 mod transaction;
 
-pub use query::Query;
 pub(crate) use rows::TypedDecoder;
-pub use rows::{QueryError, RowDecoder, Rows, TypedRows};
+pub use rows::{Query, QueryError, RowDecoder, Rows, TypedQuery, TypedRows};
 pub(crate) use statement::{NamedStatement, ParsedStatement, StatementHandle};
 pub use statement::{PrepareError, Statement};
 pub use transaction::{Transaction, TransactionError};
@@ -76,7 +74,6 @@ impl Client {
     ///     let rows = client
     ///         .query("SELECT repeat($1, $2)", ("ab", 3))
     ///         .decode_as::<(String,)>()
-    ///         .await?
     ///         .collect_all()
     ///         .await?;
     ///     assert_eq!(rows, [(String::from("ababab"),)]);
@@ -101,7 +98,6 @@ impl Client {
     ///     let rows = client
     ///         .query_typed::<(Nullable<Int8>, Int8)>("SELECT COALESCE($1, $2)", (None, 42))
     ///         .decode_as::<(i64,)>()
-    ///         .await?
     ///         .collect_all()
     ///         .await?;
     ///     assert_eq!(rows, [(42,)]);
@@ -154,6 +150,7 @@ impl Client {
     ///         let name = String::from("Grace");
     ///         client.query_prepared(&stmt, (42, Some(name.as_str())))
     ///             .decode_as::<(Int4, Nullable<Text>)>()
+    ///             .submit()
     ///             .await?
     ///     };
     ///     assert_eq!(

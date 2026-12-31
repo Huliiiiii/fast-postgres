@@ -271,7 +271,6 @@ impl StartupConfig {
     ///
     /// ```no_run
     /// use fast_postgres::StartupConfig;
-    /// use futures_util::TryStreamExt;
     /// use smol::{Timer, net::TcpStream};
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -282,18 +281,13 @@ impl StartupConfig {
     ///             database: "postgres".into(),
     ///             password: None,
     ///         };
-    ///         let (client, driver) = startup
+    ///         let (_client, driver) = startup
     ///             .connect_on(transport, |deadline| async move {
     ///                 Timer::at(deadline).await;
     ///             })
     ///             .await?;
     ///         smol::spawn(driver).detach();
     ///
-    ///         let rows = client
-    ///             .query("SELECT 42", ())
-    ///             .decode_with(|row| row.try_get::<i32>(0))
-    ///             .await?;
-    ///         assert_eq!(rows.try_collect::<Vec<_>>().await?, [42]);
     ///         Ok(())
     ///     })
     /// }

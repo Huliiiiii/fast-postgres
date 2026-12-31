@@ -64,6 +64,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 title: title.to_owned(),
             })
         })
+        .submit()
         .await?;
 
     while let Some(task) = pending.next().await {

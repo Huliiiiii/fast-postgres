@@ -31,6 +31,7 @@ fn a_later_query_can_read_a_large_row_and_discard_the_rest_while_an_earlier_resu
             let mut first = client
                 .query(FIRST, ())
                 .decode_with(|row| row.try_get::<i32>(0))
+                .submit()
                 .await
                 .unwrap();
             let mut second = client
@@ -39,6 +40,7 @@ fn a_later_query_can_read_a_large_row_and_discard_the_rest_while_an_earlier_resu
                     let value = row.try_get::<&str>(0)?;
                     Ok((value.len(), value.as_bytes().first().copied()))
                 })
+                .submit()
                 .await
                 .unwrap();
 
@@ -88,6 +90,7 @@ fn row_stream_delivers_complete_rows_as_a_fragmented_response_arrives() {
             let mut rows = client
                 .query(QUERY, ())
                 .decode_with(|row| row.try_get::<i32>(0))
+                .submit()
                 .await
                 .unwrap();
             assert_eq!(rows.next().await.unwrap().unwrap(), 12);
@@ -145,6 +148,7 @@ fn prepared_rows_arrive_before_the_next_frame_is_complete() {
                 let mut rows = client
                     .query_prepared(&statement, ())
                     .decode_as::<(Int4,)>()
+                    .submit()
                     .await
                     .unwrap();
                 assert_eq!(rows.next().await.unwrap().unwrap(), (12,));
@@ -188,6 +192,7 @@ fn discard_skips_unread_returning_rows_and_waits_for_the_affected_count() {
                     assert_ne!(value, 2, "discard must skip the unread row");
                     Ok(value)
                 })
+                .submit()
                 .await
                 .unwrap();
             assert_eq!(rows.next().await.unwrap().unwrap(), 1);
@@ -240,6 +245,7 @@ fn discard_reports_the_update_outcome_after_a_mapper_error() {
                         }
                         Ok(value)
                     })
+                    .submit()
                     .await
                     .unwrap();
                 rows.next().await.unwrap().unwrap();
@@ -354,12 +360,14 @@ fn dropping_a_queued_query_keeps_its_sql_off_the_socket() {
             let cancelled = client
                 .query("UPDATE items SET value = 99", ())
                 .decode_as::<()>()
+                .submit()
                 .await
                 .unwrap();
             drop(cancelled);
             let sentinel = client
                 .query("UPDATE items SET value = 2", ())
                 .decode_as::<()>()
+                .submit()
                 .await
                 .unwrap();
             sentinel_queued_tx.send(()).unwrap();

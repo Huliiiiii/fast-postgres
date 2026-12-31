@@ -50,7 +50,7 @@ fn a_full_request_queue_defers_encoding_until_admission() {
 
     for _ in 0..MAX_QUEUED {
         assert!(matches!(
-            pin!(client.query("SELECT 1", ()).decode_with(|_| Ok(()))).poll(&mut cx),
+            pin!(client.query("SELECT 1", ()).decode_as::<(i32,)>().submit()).poll(&mut cx),
             Poll::Ready(Ok(_))
         ));
     }
@@ -69,7 +69,8 @@ fn a_full_request_queue_defers_encoding_until_admission() {
         pin!(
             client
                 .query_typed::<(FailingParameter,)>("SELECT $1", ((),))
-                .decode_with(|_| Ok(()))
+                .decode_as::<(i32,)>()
+                .submit()
         )
         .poll(&mut cx),
         Poll::Ready(Err(SubmitError::Closed))
@@ -89,7 +90,7 @@ fn encoding_failure_releases_request_admission_capacity() {
     }
 
     assert!(matches!(
-        pin!(client.query("SELECT 1", ()).decode_with(|_| Ok(()))).poll(&mut cx),
+        pin!(client.query("SELECT 1", ()).decode_as::<(i32,)>().submit()).poll(&mut cx),
         Poll::Ready(Ok(_))
     ));
 }

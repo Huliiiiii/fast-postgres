@@ -8,9 +8,11 @@ use asyncband::mpsc;
 use futures_channel::oneshot;
 use futures_util::Stream;
 
+use super::scope::{QueryStatement, RequestScope};
 use crate::DecodeRow;
 use crate::driver;
 use crate::error::{ProtocolError, RequestError, SubmitError};
+use crate::params::ParameterTypes;
 use crate::row_types::sealed::Decode as _;
 use crate::wire;
 
@@ -36,6 +38,106 @@ pub enum QueryError {
         request: RequestError,
         columns: wire::DecodeError,
     },
+}
+#[must_use]
+pub struct Query<'client, 'stmt, 'params, P: ParameterTypes, D = ()> {
+    scope: RequestScope<'client>,
+    statement: QueryStatement<'stmt>,
+    values: P::Values<'params>,
+    decoder: D,
+}
+
+pub type TypedQuery<'client, 'stmt, 'params, P, R> =
+    Query<'client, 'stmt, 'params, P, TypedDecoder<R>>;
+
+impl<'client, 'stmt, 'params, P: ParameterTypes> Query<'client, 'stmt, 'params, P> {
+    pub(super) const fn new(
+        scope: RequestScope<'client>,
+        statement: QueryStatement<'stmt>,
+        values: P::Values<'params>,
+    ) -> Self {
+        Self {
+            scope,
+            statement,
+            values,
+            decoder: (),
+        }
+    }
+
+    /// Decode each row as the type specified by [`R`](trait@DecodeRow).
+    ///
+    /// Ignores the rest of the columns.
+    /// The column types must match even if the query returns no rows.
+    pub fn decode_as<R: DecodeRow>(self) -> TypedQuery<'client, 'stmt, 'params, P, R> {
+        self.with_decoder(PhantomData)
+    }
+
+    /// Sets the closure used to decode each row.
+    pub fn decode_with<T, F>(self, decode: F) -> Query<'client, 'stmt, 'params, P, F>
+    where
+        F: for<'row> FnMut(wire::Row<'row>) -> Result<T, wire::DecodeError>,
+    {
+        self.with_decoder(decode)
+    }
+
+    fn with_decoder<D>(self, decoder: D) -> Query<'client, 'stmt, 'params, P, D> {
+        Query {
+            scope: self.scope,
+            statement: self.statement,
+            values: self.values,
+            decoder,
+        }
+    }
+
+    /// Submits the query and waits for the command result without decoding rows.
+    /// Returns the row count if PostgreSQL reports one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - The client cannot queue the query or send it to PostgreSQL.
+    /// - PostgreSQL reports an error.
+    /// - The client does not receive the final result.
+    pub fn discard(self) -> impl Future<Output = Result<Option<u64>, QueryError>> {
+        let submission = self.scope.submit_query::<P>(self.statement, self.values);
+        async move { Ok(discard_response(submission.await?).await?) }
+    }
+}
+
+impl<'client, P: ParameterTypes, D: RowDecoder> Query<'client, '_, '_, P, D> {
+    /// Queues the query and returns a stream of decoded rows.
+    ///
+    /// If the request queue is full, `submit` waits for space.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - The connection is closed.
+    /// - The prepared statement belongs to a different connection lease.
+    /// - The SQL contains a NUL byte.
+    /// - The client cannot encode a parameter.
+    /// - A PostgreSQL protocol message exceeds the size limit.
+    pub fn submit(self) -> impl Future<Output = Result<Rows<'client, D>, SubmitError>> {
+        let submission = self.scope.submit_query::<P>(self.statement, self.values);
+        async move { Ok(Rows::new(submission.await?, self.decoder)) }
+    }
+
+    /// Submits the query and collects all decoded rows in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - The client cannot queue the query or send it to PostgreSQL.
+    /// - PostgreSQL reports an error.
+    /// - The client does not receive the final result.
+    /// - The result columns do not match the decoder, or a row cannot be decoded.
+    pub fn collect_all(self) -> impl Future<Output = Result<Vec<D::Output>, QueryError>> {
+        let submission = self.submit();
+        async move { submission.await?.collect_all().await }
+    }
 }
 
 enum RowSource {
@@ -190,6 +292,8 @@ impl<R: DecodeRow> RowDecoder for TypedDecoder<R> {
 /// A stream of decoded query rows.
 ///
 /// A result validation or decoding error ends iteration.
+/// Dropping the stream does not guarantee cancellation.
+#[must_use]
 pub struct Rows<'a, D> {
     scope: PhantomData<&'a ()>,
     stream: RowStream,
@@ -202,8 +306,8 @@ pub struct Rows<'a, D> {
 /// A stream of decoded rows described by [`R`](trait@DecodeRow).
 pub type TypedRows<'a, R> = Rows<'a, TypedDecoder<R>>;
 
-impl<'a, D> Rows<'a, D> {
-    pub(super) fn new(response_rx: oneshot::Receiver<driver::QueryResponse>, decoder: D) -> Self {
+impl<D> Rows<'_, D> {
+    const fn new(response_rx: oneshot::Receiver<driver::QueryResponse>, decoder: D) -> Self {
         Self {
             scope: PhantomData,
             stream: RowStream::Reading(RowSource::AwaitingResponse(response_rx)),
@@ -230,13 +334,8 @@ impl<'a, D> Rows<'a, D> {
     pub fn discard(self) -> impl Future<Output = Result<Option<u64>, RequestError>> {
         async move {
             let mut completion = match self.stream {
-                RowStream::Reading(RowSource::AwaitingResponse(rx)) => {
-                    match rx.await.map_err(RequestError::completion_lost)? {
-                        driver::QueryResponse::Complete { result, .. } => return result,
-                        driver::QueryResponse::Stream { completion_rx, .. } => {
-                            Completion::Pending(completion_rx)
-                        }
-                    }
+                RowStream::Reading(RowSource::AwaitingResponse(response_rx)) => {
+                    return discard_response(response_rx).await;
                 }
                 RowStream::Reading(RowSource::Streaming {
                     row_events_rx,
@@ -261,8 +360,8 @@ impl<D: RowDecoder> Rows<'_, D> {
         // Deliver the rows first.
         while self.frames.is_none() {
             match &mut self.stream {
-                RowStream::Reading(RowSource::AwaitingResponse(rx)) => {
-                    let response = ready!(Pin::new(rx).poll(cx)).map_err(|error| {
+                RowStream::Reading(RowSource::AwaitingResponse(response_rx)) => {
+                    let response = ready!(Pin::new(response_rx).poll(cx)).map_err(|error| {
                         self.stream = RowStream::Drained(None);
                         RequestError::completion_lost(error)
                     })?;
@@ -324,7 +423,7 @@ impl<D: RowDecoder> Rows<'_, D> {
     }
 
     /// Collects all remaining rows in order.
-    pub fn collect_all(self) -> impl Future<Output = Result<Vec<D::Output>, QueryError>> {
+    pub fn collect_all(mut self) -> impl Future<Output = Result<Vec<D::Output>, QueryError>> {
         async move {
             let mut collected = Vec::new();
             self.for_each_row(|row| collected.push(row)).await?;
@@ -332,21 +431,8 @@ impl<D: RowDecoder> Rows<'_, D> {
         }
     }
 
-    /// Calls `consume` for each remaining row in order and waits for the command to finish.
-    ///
-    /// If decoding fails, this will return the error immediately.
-    ///
-    /// If a previous call to `next` on this stream failed to decode a row, this will return `Ok(())` immediately.
-    /// To wait for the command result in that case, call [`discard`](Self::discard).
-    pub fn for_each_row(
-        mut self,
-        consume: impl FnMut(D::Output),
-    ) -> impl Future<Output = Result<(), QueryError>> {
-        async move { self.for_each_remaining(consume).await }
-    }
-
     // The blocking iterator needs to call discard on the same Rows after a decoding error.
-    pub(crate) fn for_each_remaining(
+    pub(crate) fn for_each_row(
         &mut self,
         mut consume: impl FnMut(D::Output),
     ) -> impl Future<Output = Result<(), QueryError>> {
@@ -397,6 +483,18 @@ impl<D: RowDecoder> Stream for Rows<'_, D> {
             this.frames = None;
         }
         Poll::Ready(Some(result))
+    }
+}
+
+fn discard_response(
+    response_rx: oneshot::Receiver<driver::QueryResponse>,
+) -> impl Future<Output = Result<Option<u64>, RequestError>> {
+    async move {
+        let completion_rx = match response_rx.await.map_err(RequestError::completion_lost)? {
+            driver::QueryResponse::Complete { result, .. } => return result,
+            driver::QueryResponse::Stream { completion_rx, .. } => completion_rx,
+        };
+        completion_rx.await.map_err(RequestError::completion_lost)?
     }
 }
 

@@ -12,12 +12,13 @@ mod wire;
 
 pub use client::{
     Client, PrepareError, Query, QueryError, RowDecoder, Rows, Statement, Transaction,
-    TransactionError, TypedRows,
+    TransactionError, TypedQuery, TypedRows,
 };
 #[cfg(any(feature = "smol", feature = "tokio"))]
 pub use connect::{Config, Endpoint, Tls};
 pub use connect::{ConnectError, StartupConfig};
 pub use driver::Driver;
+pub use error::{ExecuteError, RequestError, SubmitError};
 #[cfg(feature = "derive")]
 pub use fast_postgres_derive::DecodeRow;
 pub use pool::{Lease, Pool};

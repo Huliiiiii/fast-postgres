@@ -13,7 +13,6 @@ use async_io::{Async, Timer};
 use fast_postgres::Config;
 use fast_postgres::Pool;
 use futures_executor::block_on;
-use futures_util::TryStreamExt;
 
 use fixtures::{fixture_port, startup_config};
 
@@ -47,9 +46,7 @@ fn host_driven_connections_roll_back_and_return_to_the_pool() {
         let pids = lease
             .query("SELECT pg_backend_pid()", ())
             .decode_with(|row| row.try_get::<i32>(0))
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await
             .unwrap();
         let pid = pids[0];
@@ -66,9 +63,7 @@ fn host_driven_connections_roll_back_and_return_to_the_pool() {
         let rows = lease
             .query("SELECT count(*) FROM runtime_test", ())
             .decode_with(|row| row.try_get::<i64>(0))
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await
             .unwrap();
         assert_eq!(rows, [0]);
@@ -81,9 +76,7 @@ fn host_driven_connections_roll_back_and_return_to_the_pool() {
                 (),
             )
             .decode_with(|row| Ok((row.try_get::<i32>(0)?, row.try_get::<bool>(1)?)))
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
+            .collect_all()
             .await
             .unwrap();
         assert_eq!(rows, [(pid, true)]);
@@ -112,8 +105,7 @@ fn assert_tokio_transport(
                     (),
                 )
                 .decode_with(|row| Ok((row.try_get::<bool>(0)?, row.try_get::<bool>(1)?)))
-                .await?
-                .try_collect::<Vec<_>>()
+                .collect_all()
                 .await?;
             assert_eq!(rows, [expected]);
             Ok(())

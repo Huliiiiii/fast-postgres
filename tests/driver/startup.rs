@@ -147,6 +147,7 @@ fn a_query_decodes_utf8_without_a_startup_client_encoding_report() {
             let mut rows = client
                 .query(QUERY, ())
                 .decode_with(|row| row.try_get::<String>(0))
+                .submit()
                 .await
                 .unwrap();
             assert_eq!(rows.next().await.unwrap().unwrap(), VALUE);

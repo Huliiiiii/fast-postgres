@@ -193,6 +193,7 @@ fn query_decoding_reports_the_reason_a_column_could_not_be_decoded() {
                         }
                         row.try_get::<String>(0)
                     })
+                    .submit()
                     .await
                     .unwrap();
                 let error = rows.next().await.unwrap().unwrap_err();
@@ -250,6 +251,7 @@ async |client| {
             let mut rows = client
                 .query(SELECT, ())
                 .decode_as::<(Text,)>()
+                .submit()
                 .await
                 .unwrap();
             assert!(matches!(
@@ -261,6 +263,7 @@ async |client| {
             let mut rows = client
                 .query(SELECT, ())
                 .decode_as::<(Text,)>()
+                .submit()
                 .await
                 .unwrap();
             let error = rows.next().await.unwrap().unwrap_err();
@@ -304,6 +307,7 @@ async |client| {
             let rows = client
                 .query(UPDATE, ())
                 .decode_as::<(Int4,)>()
+                .submit()
                 .await
                 .unwrap();
             assert_eq!(rows.discard().await.unwrap(), Some(1));
@@ -311,6 +315,7 @@ async |client| {
             let mut rows = client
                 .query(UPDATE, ())
                 .decode_as::<(Int4,)>()
+                .submit()
                 .await
                 .unwrap();
             let error = rows.next().await.unwrap().unwrap_err();
@@ -324,17 +329,18 @@ async |client| {
             let mut rows = client
                 .query(UPDATE, ())
                 .decode_as::<()>()
+                .submit()
                 .await
                 .unwrap();
             assert!(rows.next().await.is_none());
             assert_eq!(rows.rows_affected(), Some(1));
 
-            let rows = client
+            let error = client
                 .query(UPDATE, ())
                 .decode_as::<(Int4,)>()
+                .collect_all()
                 .await
-                .unwrap();
-            let error = rows.collect_all().await.unwrap_err();
+                .unwrap_err();
             assert!(matches!(
                 error,
                 QueryError::RequestWithColumnError {
@@ -346,6 +352,7 @@ async |client| {
             let mut rows = client
                 .query(INVALID, ())
                 .decode_as::<(Int4,)>()
+                .submit()
                 .await
                 .unwrap();
             let error = rows.next().await.unwrap().unwrap_err();
@@ -395,6 +402,7 @@ fn mapper_error_stops_decoding_and_allows_a_followup_query() {
                         _ => Ok(value),
                     }
                 })
+                .submit()
                 .await
                 .unwrap();
             assert_eq!(rows.next().await.unwrap().unwrap(), 1);
@@ -441,6 +449,7 @@ fn an_invalid_row_is_reported_without_calling_the_mapper() {
             let mut rows = client
                 .query(QUERY, ())
                 .decode_with::<(), _>(|_| panic!("mapper received an invalid row"))
+                .submit()
                 .await
                 .unwrap();
             assert!(matches!(
@@ -497,11 +506,13 @@ fn an_invalid_frame_length_retires_the_connection_and_reports_unknown_outcomes()
             let select = client
                 .query("SELECT value FROM items", ())
                 .decode_as::<()>()
+                .submit()
                 .await
                 .unwrap();
             let update = client
                 .query("UPDATE items SET value = 1", ())
                 .decode_as::<()>()
+                .submit()
                 .await
                 .unwrap();
 
@@ -542,6 +553,35 @@ fn connect_blocking(address: SocketAddr) -> blocking::Client<TcpStream> {
 }
 
 #[test]
+fn dropping_unread_blocking_rows_skips_the_query_but_discard_runs_it() {
+    let (address, listener) = listener();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            block_on(timeout(DEADLINE, async {
+                let mut peer = Peer::accept(&listener).await;
+                peer.extended(b"UPDATE items SET value = 2").await;
+                peer.update(b"UPDATE 2\0").await;
+            }))
+            .expect("only the discarded query should reach the peer");
+        });
+
+        let mut client = connect_blocking(address);
+        drop(
+            client
+                .query("UPDATE items SET value = 1", ())
+                .decode_as::<()>()
+                .submit()
+                .unwrap(),
+        );
+        let affected = client
+            .query("UPDATE items SET value = 2", ())
+            .discard()
+            .unwrap();
+        assert_eq!(affected, Some(2));
+    });
+}
+
+#[test]
 fn blocking_collect_all_preserves_the_decode_error_after_completion_or_disconnect() {
     const QUERY: &str = "SELECT generate_series(1, 10000)";
     const SECOND_QUERY: &str = "SELECT 1";
@@ -575,7 +615,6 @@ fn blocking_collect_all_preserves_the_decode_error_after_completion_or_disconnec
             let error = client
                 .query(sql, ())
                 .decode_with(|row| row.try_get::<String>(0))
-                .unwrap()
                 .collect_all()
                 .unwrap_err();
             assert!(
@@ -630,7 +669,6 @@ fn a_blocking_prepared_query_reports_a_server_error_after_decoding_a_row() {
                 row_tx.send(()).unwrap();
                 Ok(value)
             })
-            .unwrap()
             .collect_all()
             .unwrap_err();
         assert!(
@@ -640,6 +678,7 @@ fn a_blocking_prepared_query_reports_a_server_error_after_decoding_a_row() {
         let mut rows = client
             .query_prepared(&statement, ())
             .decode_as::<(Int4,)>()
+            .submit()
             .unwrap();
         assert_eq!(rows.next().unwrap().unwrap(), (12,));
         row_tx.send(()).unwrap();

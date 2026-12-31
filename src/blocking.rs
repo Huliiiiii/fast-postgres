@@ -95,50 +95,90 @@ impl<S: Read + Write> Client<S> {
     }
 }
 
-/// A query with typed parameters on a blocking client.
-#[must_use = "unused queries are never submitted"]
-pub struct Query<'client, 'statement, 'params, S, P: ParameterTypes> {
+/// A blocking query.
+#[must_use]
+pub struct Query<'client, 'stmt, 'params, S, P: ParameterTypes, D = ()> {
+    query: crate::Query<'client, 'stmt, 'params, P, D>,
     driver: &'client mut driver::BlockingDriver<S>,
-    query: crate::Query<'client, 'statement, 'params, P>,
 }
 
-impl<'client, S: Read + Write, P: ParameterTypes> Query<'client, '_, '_, S, P> {
-    /// Queues the query and returns an iterator that calls `decode` for each row.
-    pub fn decode_with<T, F>(self, decode: F) -> Result<Rows<'client, S, F>, SubmitError>
+pub type TypedQuery<'client, 'stmt, 'params, S, P, R> =
+    Query<'client, 'stmt, 'params, S, P, TypedDecoder<R>>;
+
+impl<'client, 'stmt, 'params, S: Read + Write, P: ParameterTypes>
+    Query<'client, 'stmt, 'params, S, P>
+{
+    /// Decode each row as the type specified by [`R`](trait@DecodeRow).
+    ///
+    /// Ignores the rest of the columns.
+    /// The column types must match even if the query returns no rows.
+    pub fn decode_as<R: DecodeRow>(self) -> TypedQuery<'client, 'stmt, 'params, S, P, R> {
+        Query {
+            query: self.query.decode_as::<R>(),
+            driver: self.driver,
+        }
+    }
+
+    /// Sets the closure used to decode each row.
+    pub fn decode_with<T, F>(self, decode: F) -> Query<'client, 'stmt, 'params, S, P, F>
     where
         F: for<'row> FnMut(wire::Row<'row>) -> Result<T, wire::DecodeError>,
     {
-        let rows = self.driver.run(self.query.decode_with(decode))?;
+        Query {
+            query: self.query.decode_with(decode),
+            driver: self.driver,
+        }
+    }
+
+    /// Runs the query without decoding rows and returns the row count if reported.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - The client cannot queue the query or send it to PostgreSQL.
+    /// - PostgreSQL reports an error.
+    /// - The client does not receive the final result.
+    pub fn discard(self) -> Result<Option<u64>, QueryError> {
+        self.driver.run(self.query.discard())
+    }
+}
+
+impl<'client, S: Read + Write, P: ParameterTypes, D: RowDecoder> Query<'client, '_, '_, S, P, D> {
+    /// Enqueues the query and returns an iterator that borrows the client.
+    ///
+    /// The driver sends the query when you start reading rows or call [`Rows::discard`].
+    /// Dropping the iterator before then leaves the query unsent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - The connection is closed.
+    /// - The prepared statement belongs to a different connection lease.
+    /// - The SQL contains a NUL byte.
+    /// - The client cannot encode a parameter.
+    /// - A PostgreSQL protocol message exceeds the size limit.
+    pub fn submit(self) -> Result<Rows<'client, S, D>, SubmitError> {
+        let rows = self.driver.run(self.query.submit())?;
         Ok(Rows {
             rows,
             driver: DriverGuard(self.driver),
         })
     }
 
-    /// Decode each row as the type specified by [`R`](trait@DecodeRow).
+    /// Runs the query and collects all decoded rows in order.
     ///
-    /// Ignores the rest of the columns.
-    /// The column types must match even if the query returns no rows.
+    /// # Errors
     ///
-    /// ```no_run
-    /// use std::io::{Read, Write};
+    /// Returns an error if:
     ///
-    /// use fast_postgres::{QueryError, blocking::Client, params::Int4};
-    ///
-    /// fn query<S: Read + Write>(client: &mut Client<S>) -> Result<(), QueryError> {
-    ///     let rows = client
-    ///         .query_typed::<(Int4,)>("SELECT $1, NULL::text", (42,))
-    ///         .decode_as::<(Int4,)>()?;
-    ///     assert_eq!(rows.collect_all()?, [(42,)]);
-    ///     Ok(())
-    /// }
-    /// ```
-    pub fn decode_as<R: DecodeRow>(self) -> Result<TypedRows<'client, S, R>, SubmitError> {
-        let rows = self.driver.run(self.query.decode_as::<R>())?;
-        Ok(Rows {
-            rows,
-            driver: DriverGuard(self.driver),
-        })
+    /// - The client cannot queue the query or send it to PostgreSQL.
+    /// - PostgreSQL reports an error.
+    /// - The client does not receive the final result.
+    /// - The result columns do not match the decoder, or a row cannot be decoded.
+    pub fn collect_all(self) -> Result<Vec<D::Output>, QueryError> {
+        self.submit()?.collect_all()
     }
 }
 
@@ -161,7 +201,7 @@ impl<S> Drop for DriverGuard<'_, S> {
 /// use fast_postgres::{blocking::Client, params::Int4};
 ///
 /// fn query(client: &mut Client<std::net::TcpStream>) {
-///     let mut rows = client.query("SELECT 1", ()).decode_as::<(Int4,)>().unwrap();
+///     let mut rows = client.query("SELECT 1", ()).decode_as::<(Int4,)>().submit().unwrap();
 ///     let _ = rows.next();
 ///     client.execute("SELECT 2", ()).unwrap();
 /// }
@@ -195,25 +235,14 @@ impl<S: Read + Write, D: RowDecoder> Rows<'_, S, D> {
     /// Collects all remaining rows in order.
     ///
     /// If decoding fails, this discards remaining rows, waits for the command result, and returns the decoding error.
-    pub fn collect_all(self) -> Result<Vec<D::Output>, QueryError> {
+    pub fn collect_all(mut self) -> Result<Vec<D::Output>, QueryError> {
         let mut rows = Vec::new();
-        self.for_each_row(|row| rows.push(row))?;
-        Ok(rows)
-    }
-
-    /// Calls `consume` for each remaining row in order.
-    ///
-    /// If decoding fails, the driver discards unread rows and waits for the command to finish.
-    /// This returns the decoding error even if the command also fails.
-    ///
-    /// If `next` already returned a decoding error on this iterator, this returns `Ok(())` immediately.
-    /// To wait for the command result in that case, call [`discard`](Self::discard).
-    pub fn for_each_row(mut self, consume: impl FnMut(D::Output)) -> Result<(), QueryError> {
-        let result = self.driver.0.run(self.rows.for_each_remaining(consume));
-        if result.is_err() {
+        let collect = self.rows.for_each_row(|row| rows.push(row));
+        if let Err(error) = self.driver.0.run(collect) {
             let _ = self.discard();
+            return Err(error);
         }
-        result
+        Ok(rows)
     }
 }
 

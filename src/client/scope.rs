@@ -9,7 +9,7 @@ use crate::error::{DispatchFailure, ExecuteError, RequestError, SessionEnd, Subm
 use crate::params::{Encode, ParameterTypes};
 use crate::wire;
 
-use super::{NamedStatement, PrepareError, Rows, Statement, StatementHandle, Transaction};
+use super::{NamedStatement, PrepareError, Statement, StatementHandle, Transaction};
 
 pub(super) enum QueryStatement<'a> {
     Text(&'a str),
@@ -150,12 +150,11 @@ impl<'a> RequestScope<'a> {
         Ok(completion_rx)
     }
 
-    pub(super) fn query<P: ParameterTypes, F>(
+    pub(super) fn submit_query<P: ParameterTypes>(
         self,
         query: QueryStatement<'_>,
         values: P::Values<'_>,
-        decode: F,
-    ) -> impl Future<Output = Result<Rows<'a, F>, SubmitError>> {
+    ) -> impl Future<Output = Result<oneshot::Receiver<driver::QueryResponse>, SubmitError>> {
         async move {
             query.validate(self.handle, self.lease)?;
             let slot = self.reserve_slot().await?;
@@ -173,7 +172,7 @@ impl<'a> RequestScope<'a> {
                 },
                 bytes,
             )?;
-            Ok(Rows::new(response_rx, decode))
+            Ok(response_rx)
         }
     }
 
