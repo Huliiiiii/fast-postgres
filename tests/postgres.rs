@@ -45,6 +45,7 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
                 [1]
             );
         }
+        #[cfg(feature = "tls")]
         if let Some(ca) = std::env::var_os("FAST_POSTGRES_TEST_CA_DER") {
             let client = transport::tls_config(ca)?.connect_smol().await?;
             assert_eq!(

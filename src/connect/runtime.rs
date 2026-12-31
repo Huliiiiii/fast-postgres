@@ -1,13 +1,16 @@
-use std::future::{Future, ready};
+#[cfg(not(feature = "tls"))]
+pub(super) use std::convert::Infallible as Tls;
+use std::future::Future;
 use std::io;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use futures_util::{FutureExt, TryFutureExt};
-use rustls::{ClientConfig, pki_types::ServerName};
+#[cfg(unix)]
+use futures_util::FutureExt;
 
-use super::{ConnectError, StartupConfig, Transport, tls::negotiate_tls};
+#[cfg(feature = "tls")]
+pub(super) use super::tls::Tls;
+use super::{ConnectError, StartupConfig, Transport};
 
 /// Configuration for opening a PostgreSQL connection.
 #[derive(Clone)]
@@ -27,7 +30,7 @@ pub enum Endpoint {
         host: String,
         /// The server's TCP port.
         port: u16,
-        /// TLS settings. `Some` requires TLS, and `None` uses plain TCP.
+        /// `Some(config)` requires TLS, and `None` uses plain TCP.
         tls: Option<Tls>,
     },
     /// A Unix socket connection.
@@ -40,44 +43,22 @@ pub enum Endpoint {
     },
 }
 
-/// Settings for securing a PostgreSQL TCP connection with TLS.
-#[derive(Clone)]
-pub struct Tls {
-    /// The DNS name or IP address that rustls verifies against the server certificate.
-    pub server_name: String,
-    /// The rustls client configuration.
-    pub config: Arc<ClientConfig>,
-}
-
-pub(super) fn open_tcp<S: Transport + 'static>(
+pub(super) async fn open_tcp<S: Transport + 'static>(
     connect: impl Future<Output = io::Result<S>>,
     set_nodelay: impl FnOnce(&S) -> io::Result<()>,
     tls: Option<&Tls>,
-) -> impl Future<Output = Result<Box<dyn Transport>, ConnectError>> {
-    async move {
-        let tls = if let Some(tls) = tls {
-            let server_name = ServerName::try_from(tls.server_name.clone())
-                .map_err(ConnectError::context("invalid TLS server name"))?;
-            Some((server_name, tls))
-        } else {
-            None
-        };
-        let stream = connect
-            .await
-            .map_err(ConnectError::context("failed to open a TCP connection"))?;
-        set_nodelay(&stream).map_err(ConnectError::context(
-            "failed to set TCP_NODELAY on the socket",
-        ))?;
-        let transport = if let Some((server_name, tls)) = tls {
-            negotiate_tls(stream, server_name, tls.config.clone())
-                .map_ok(|stream| Box::new(stream) as Box<dyn Transport>)
-                .right_future()
-        } else {
-            ready(Ok(Box::new(stream) as Box<dyn Transport>)).left_future()
-        };
-        Ok(transport)
+) -> Result<Box<dyn Transport>, ConnectError> {
+    let stream = connect
+        .await
+        .map_err(ConnectError::context("failed to open a TCP connection"))?;
+    set_nodelay(&stream).map_err(ConnectError::context(
+        "failed to set TCP_NODELAY on the socket",
+    ))?;
+    match tls {
+        #[cfg(feature = "tls")]
+        Some(tls) => tls.connect(stream).await,
+        _ => Ok(Box::new(stream)),
     }
-    .try_flatten()
 }
 
 #[cfg(unix)]

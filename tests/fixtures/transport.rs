@@ -25,6 +25,7 @@ pub fn unix_config() -> Option<Config> {
     })
 }
 
+#[cfg(feature = "tls")]
 pub fn tls_config(ca: impl AsRef<std::path::Path>) -> Result<Config, Box<dyn std::error::Error>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(rustls::pki_types::CertificateDer::from(std::fs::read(ca)?))?;
@@ -36,7 +37,7 @@ pub fn tls_config(ca: impl AsRef<std::path::Path>) -> Result<Config, Box<dyn std
             host: "127.0.0.1".into(),
             port: fixture_port(),
             tls: Some(fast_postgres::Tls {
-                server_name: "localhost".into(),
+                server_name: "localhost".try_into()?,
                 config: tls.into(),
             }),
         },

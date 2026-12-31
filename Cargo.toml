@@ -8,8 +8,9 @@ default = ["simd-utf8"]
 derive = ["dep:fast-postgres-derive"]
 jiff = ["dep:jiff", "postgres-types/with-jiff-1"]
 simd-utf8 = ["dep:simdutf8"]
-smol = ["dep:futures-rustls", "dep:rustls", "dep:smol"]
-tokio = ["dep:futures-rustls", "dep:rustls", "dep:tokio", "dep:tokio-util"]
+smol = ["dep:smol"]
+tls = ["dep:futures-rustls", "dep:rustls"]
+tokio = ["dep:tokio", "dep:tokio-util"]
 
 [dependencies]
 asyncband = { version = "0.8", features = ["mpsc", "semaphore"] }

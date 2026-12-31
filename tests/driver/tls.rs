@@ -23,7 +23,7 @@ fn tls_negotiation_exposes_an_io_cause_only_after_the_server_accepts_tls() {
                     host: "127.0.0.1".into(),
                     port: address.port(),
                     tls: Some(Tls {
-                        server_name: "localhost".into(),
+                        server_name: "localhost".try_into().unwrap(),
                         config: tls.clone(),
                     }),
                 },
@@ -64,30 +64,4 @@ fn tls_negotiation_exposes_an_io_cause_only_after_the_server_accepts_tls() {
         }
     }))
     .expect("the client did not reject the SSLRequest response");
-}
-
-#[test]
-fn an_invalid_tls_server_name_preserves_its_configuration_error_cause() {
-    let tls = rustls::ClientConfig::builder()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
-    let config = Config {
-        endpoint: Endpoint::Tcp {
-            host: "127.0.0.1".into(),
-            port: 0,
-            tls: Some(Tls {
-                server_name: "invalid server name".into(),
-                config: std::sync::Arc::new(tls),
-            }),
-        },
-        startup: startup_config(),
-    };
-    let Err(error) = block_on(config.connect_smol()) else {
-        panic!("expected a configuration error for an invalid TLS server name");
-    };
-    assert!(
-        error
-            .source()
-            .is_some_and(|source| source.is::<rustls::pki_types::InvalidDnsNameError>())
-    );
 }

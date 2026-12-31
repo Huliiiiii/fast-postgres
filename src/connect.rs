@@ -1,9 +1,9 @@
-#[cfg(any(feature = "smol", feature = "tokio"))]
+#[cfg(async_runtime)]
 mod runtime;
 #[cfg(feature = "smol")]
 mod smol;
 mod startup;
-#[cfg(any(feature = "smol", feature = "tokio"))]
+#[cfg(all(async_runtime, feature = "tls"))]
 mod tls;
 #[cfg(feature = "tokio")]
 mod tokio;
@@ -24,9 +24,11 @@ use crate::driver;
 use crate::error::{DatabaseError, ProtocolError};
 use crate::wire;
 
-#[cfg(any(feature = "smol", feature = "tokio"))]
-pub use self::runtime::{Config, Endpoint, Tls};
+#[cfg(async_runtime)]
+pub use self::runtime::{Config, Endpoint};
 use self::startup::{Startup, StartupAction, StartupServerMessage};
+#[cfg(all(async_runtime, feature = "tls"))]
+pub use self::tls::Tls;
 
 /// A failure during connection setup.
 #[derive(Debug, thiserror::Error)]

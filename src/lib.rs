@@ -14,8 +14,10 @@ pub use client::{
     Client, PrepareError, Query, QueryError, RowDecoder, Rows, Statement, Transaction,
     TransactionError, TypedQuery, TypedRows,
 };
-#[cfg(any(feature = "smol", feature = "tokio"))]
-pub use connect::{Config, Endpoint, Tls};
+#[cfg(all(async_runtime, feature = "tls"))]
+pub use connect::Tls;
+#[cfg(async_runtime)]
+pub use connect::{Config, Endpoint};
 pub use connect::{ConnectError, StartupConfig};
 pub use driver::Driver;
 pub use error::{ExecuteError, RequestError, SubmitError};

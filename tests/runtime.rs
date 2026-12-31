@@ -127,7 +127,7 @@ fn tokio_connections_run_queries_over_tcp_and_unix_sockets()
     Ok(())
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "tls"))]
 #[test]
 #[ignore = "requires a PostgreSQL fixture with TLS enabled"]
 fn tokio_connections_run_queries_over_tls() -> Result<(), Box<dyn std::error::Error>> {

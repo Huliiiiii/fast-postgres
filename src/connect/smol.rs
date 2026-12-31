@@ -34,42 +34,6 @@ impl Config {
     ///     config.connect_smol().await
     /// }
     /// ```
-    ///
-    /// # Connecting with TLS
-    ///
-    /// ```no_run
-    /// use std::{error::Error, fs, sync::Arc};
-    ///
-    /// use fast_postgres::{Client, Config, Endpoint, StartupConfig, Tls};
-    /// use rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::CertificateDer};
-    ///
-    /// fn connect(password: &str) -> Result<Client, Box<dyn Error>> {
-    ///     let mut roots = RootCertStore::empty();
-    ///     roots.add(CertificateDer::from(fs::read("postgres-ca.der")?))?;
-    ///     let tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-    ///         .with_safe_default_protocol_versions()?
-    ///         .with_root_certificates(roots)
-    ///         .with_no_client_auth();
-    ///
-    ///     let host = "db.example.com";
-    ///     let config = Config {
-    ///         endpoint: Endpoint::Tcp {
-    ///             host: host.into(),
-    ///             port: 5432,
-    ///             tls: Some(Tls {
-    ///                 server_name: host.into(),
-    ///                 config: Arc::new(tls),
-    ///             }),
-    ///         },
-    ///         startup: StartupConfig {
-    ///             user: "app_user".into(),
-    ///             database: "app_db".into(),
-    ///             password: Some(password.into()),
-    ///         },
-    ///     };
-    ///     Ok(smol::block_on(config.connect_smol())?)
-    /// }
-    /// ```
     pub fn connect_smol(&self) -> impl Future<Output = Result<Client, ConnectError>> {
         let timer = |deadline| smol::Timer::at(deadline).map(|_| ());
         async move {

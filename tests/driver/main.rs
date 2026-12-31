@@ -2,7 +2,7 @@ mod prepared;
 mod queries;
 mod startup;
 mod streaming;
-#[cfg(feature = "smol")]
+#[cfg(all(feature = "smol", feature = "tls"))]
 mod tls;
 mod transactions;
 
