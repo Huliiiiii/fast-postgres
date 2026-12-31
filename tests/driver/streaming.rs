@@ -28,9 +28,9 @@ fn a_later_query_can_read_a_large_row_and_discard_the_rest_while_an_earlier_resu
 
     run_with_peer(
         async |client| {
-            let mut first = client
+            let first = client
                 .query(FIRST, ())
-                .decode_with(|row| row.try_get::<i32>(0))
+                .decode_as::<(i32,)>()
                 .submit()
                 .await
                 .unwrap();
@@ -49,6 +49,7 @@ fn a_later_query_can_read_a_large_row_and_discard_the_rest_while_an_earlier_resu
                 (VALUE_SIZE, Some(b'x'))
             );
             assert_eq!(second.discard().await.unwrap(), Some(2));
+            let mut first = first.map(|(value,)| value);
             assert_eq!(first.next().await.unwrap().unwrap(), 10);
             assert!(first.next().await.is_none());
             assert_eq!(first.rows_affected(), Some(1));
@@ -187,14 +188,14 @@ fn discard_skips_unread_returning_rows_and_waits_for_the_affected_count() {
         async |client| {
             let mut rows = client
                 .query(QUERY, ())
-                .decode_with(|row| {
-                    let value = row.try_get::<i32>(0)?;
-                    assert_ne!(value, 2, "discard must skip the unread row");
-                    Ok(value)
-                })
+                .decode_with(|row| row.try_get::<i32>(0))
                 .submit()
                 .await
-                .unwrap();
+                .unwrap()
+                .map(|value| {
+                    assert_ne!(value, 2, "discard must skip the unread row");
+                    value
+                });
             assert_eq!(rows.next().await.unwrap().unwrap(), 1);
 
             let mut discard = pin!(rows.discard());

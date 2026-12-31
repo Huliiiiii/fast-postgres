@@ -53,7 +53,12 @@ fn collect_all_resumes_from_the_current_batch() {
         tx.send(Ok(Some(3))).unwrap();
 
         assert_eq!(rows.next().await.unwrap().unwrap(), (12,));
-        assert_eq!(rows.collect_all().await.unwrap(), [(6,), (4,)]);
+        let mut sum = 0;
+        let rows = rows.map(|(value,)| value).map(|value| {
+            sum += value;
+            sum
+        });
+        assert_eq!(rows.collect_all().await.unwrap(), [6, 10]);
     });
 }
 
@@ -140,7 +145,8 @@ fn typed_rows_decode_rust_types_and_markers_in_the_same_tuple() {
 fn typed_rows_wait_for_completion_before_reporting_a_column_mismatch() {
     block_on(async {
         let (completion_tx, completion_rx) = oneshot::channel();
-        let mut rows = TypedRows::<(String,)>::new(streaming(&[], completion_rx), PhantomData);
+        let mut rows = TypedRows::<(String,)>::new(streaming(&[], completion_rx), PhantomData)
+            .map(|(value,)| value);
 
         assert!(poll!(rows.next()).is_pending());
         completion_tx.send(Ok(Some(0))).unwrap();

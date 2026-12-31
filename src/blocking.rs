@@ -231,7 +231,18 @@ impl<S: Read + Write, D> Rows<'_, S, D> {
     }
 }
 
-impl<S: Read + Write, D: RowDecoder> Rows<'_, S, D> {
+impl<'client, S: Read + Write, D: RowDecoder> Rows<'client, S, D> {
+    /// Applies `f` to each successfully decoded row.
+    pub fn map<T>(
+        self,
+        f: impl FnMut(D::Output) -> T,
+    ) -> Rows<'client, S, impl RowDecoder<Output = T>> {
+        Rows {
+            rows: self.rows.map(f),
+            driver: self.driver,
+        }
+    }
+
     /// Collects all remaining rows in order.
     ///
     /// If decoding fails, this discards remaining rows, waits for the command result, and returns the decoding error.

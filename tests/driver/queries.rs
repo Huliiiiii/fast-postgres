@@ -679,8 +679,9 @@ fn a_blocking_prepared_query_reports_a_server_error_after_decoding_a_row() {
             .query_prepared(&statement, ())
             .decode_as::<(Int4,)>()
             .submit()
-            .unwrap();
-        assert_eq!(rows.next().unwrap().unwrap(), (12,));
+            .unwrap()
+            .map(|(value,)| value);
+        assert_eq!(rows.next().unwrap().unwrap(), 12);
         row_tx.send(()).unwrap();
         assert!(matches!(
             rows.next(),

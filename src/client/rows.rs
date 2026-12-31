@@ -68,6 +68,21 @@ impl<'client, 'stmt, 'params, P: ParameterTypes> Query<'client, 'stmt, 'params, 
     ///
     /// Ignores the rest of the columns.
     /// The column types must match even if the query returns no rows.
+    ///
+    /// ```no_run
+    /// use fast_postgres::{Client, QueryError};
+    ///
+    /// async fn user_labels(client: &Client) -> Result<Vec<String>, QueryError> {
+    ///     client
+    ///         .query("SELECT id, name FROM users", ())
+    ///         .decode_as::<(i32, String)>()
+    ///         .submit()
+    ///         .await?
+    ///         .map(|(id, name)| format!("{id}: {name}"))
+    ///         .collect_all()
+    ///         .await
+    /// }
+    /// ```
     pub fn decode_as<R: DecodeRow>(self) -> TypedQuery<'client, 'stmt, 'params, P, R> {
         self.with_decoder(PhantomData)
     }
@@ -289,6 +304,28 @@ impl<R: DecodeRow> RowDecoder for TypedDecoder<R> {
     }
 }
 
+struct MapDecoder<D, F> {
+    decoder: D,
+    map: F,
+}
+
+impl<D, F, T> RowDecoder for MapDecoder<D, F>
+where
+    D: RowDecoder,
+    F: FnMut(D::Output) -> T,
+{
+    type Output = T;
+
+    fn validate_columns(columns: &[wire::ColumnMeta]) -> Result<(), wire::DecodeError> {
+        D::validate_columns(columns)
+    }
+
+    #[inline]
+    fn decode(&mut self, row: wire::Row<'_>) -> Result<T, wire::DecodeError> {
+        self.decoder.decode(row).map(&mut self.map)
+    }
+}
+
 /// A stream of decoded query rows.
 ///
 /// A result validation or decoding error ends iteration.
@@ -354,7 +391,22 @@ impl<D> Rows<'_, D> {
     }
 }
 
-impl<D: RowDecoder> Rows<'_, D> {
+impl<'a, D: RowDecoder> Rows<'a, D> {
+    /// Applies `f` to each successfully decoded row.
+    pub fn map<T>(self, f: impl FnMut(D::Output) -> T) -> Rows<'a, impl RowDecoder<Output = T>> {
+        Rows {
+            scope: self.scope,
+            stream: self.stream,
+            frames: self.frames,
+            columns: self.columns,
+            value_ranges: self.value_ranges,
+            decoder: MapDecoder {
+                decoder: self.decoder,
+                map: f,
+            },
+        }
+    }
+
     fn poll_fill_batch(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), QueryError>> {
         // A complete response can include both rows and a command error.
         // Deliver the rows first.
