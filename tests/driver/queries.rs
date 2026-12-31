@@ -63,13 +63,14 @@ fn execute_binds_parameter_formats_and_values_in_placeholder_order() {
         async |client| {
             let encode_count = AtomicUsize::new(0);
             let text = |value| (TextValue::Text(value), &encode_count);
+            let null = (TextValue::NullAfterWrite, &encode_count);
             client
-                .execute::<(Nullable<TextInput>, Int4, TextInput)>(
+                .execute(
                     "SELECT $1, $2, $3",
                     (
-                        Some((TextValue::NullAfterWrite, &encode_count)),
+                        Nullable::<TextInput>::bind(Some(null)),
                         42,
-                        text("abc"),
+                        TextInput::bind(text("abc")),
                     ),
                 )
                 .await
@@ -77,7 +78,7 @@ fn execute_binds_parameter_formats_and_values_in_placeholder_order() {
             assert_eq!(encode_count.load(Ordering::Relaxed), 2);
 
             client
-                .execute::<(TextInput, TextInput)>("SELECT $1, $2", (text("a"), text("bc")))
+                .execute_typed::<(TextInput, TextInput)>("SELECT $1, $2", (text("a"), text("bc")))
                 .await
                 .unwrap();
             assert_eq!(encode_count.load(Ordering::Relaxed), 4);
@@ -154,7 +155,7 @@ fn execute_reports_the_parameter_encoding_error_before_sending() {
     run_with_peer(
         async |client| {
             let error = client
-                .execute::<(Int4, FailingParameter)>("SELECT $1, $2", (42, ()))
+                .execute_typed::<(Int4, FailingParameter)>("SELECT $1, $2", (42, ()))
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -185,7 +186,7 @@ fn query_decoding_reports_the_reason_a_column_could_not_be_decoded() {
                 (WITH_COLUMN, DecodeErrorKind::ValueDecode),
             ] {
                 let mut rows = client
-                    .query::<()>(query, ())
+                    .query(query, ())
                     .decode_with(|row| {
                         if expected == DecodeErrorKind::ValueDecode {
                             assert_eq!(row.try_get::<Option<String>>(0).unwrap(), None);
@@ -247,7 +248,7 @@ fn typed_queries_report_column_mismatches_even_without_rows() {
     run_with_peer(
 async |client| {
             let mut rows = client
-                .query::<()>(SELECT, ())
+                .query(SELECT, ())
                 .decode_as::<(Text,)>()
                 .await
                 .unwrap();
@@ -258,7 +259,7 @@ async |client| {
             ));
 
             let mut rows = client
-                .query::<()>(SELECT, ())
+                .query(SELECT, ())
                 .decode_as::<(Text,)>()
                 .await
                 .unwrap();
@@ -301,14 +302,14 @@ fn typed_queries_report_missing_columns_when_the_server_sends_no_data() {
     run_with_peer(
 async |client| {
             let rows = client
-                .query::<()>(UPDATE, ())
+                .query(UPDATE, ())
                 .decode_as::<(Int4,)>()
                 .await
                 .unwrap();
             assert_eq!(rows.discard().await.unwrap(), Some(1));
 
             let mut rows = client
-                .query::<()>(UPDATE, ())
+                .query(UPDATE, ())
                 .decode_as::<(Int4,)>()
                 .await
                 .unwrap();
@@ -321,7 +322,7 @@ async |client| {
             assert_eq!(rows.discard().await.unwrap(), Some(1));
 
             let mut rows = client
-                .query::<()>(UPDATE, ())
+                .query(UPDATE, ())
                 .decode_as::<()>()
                 .await
                 .unwrap();
@@ -329,7 +330,7 @@ async |client| {
             assert_eq!(rows.rows_affected(), Some(1));
 
             let rows = client
-                .query::<()>(UPDATE, ())
+                .query(UPDATE, ())
                 .decode_as::<(Int4,)>()
                 .await
                 .unwrap();
@@ -343,7 +344,7 @@ async |client| {
             ));
 
             let mut rows = client
-                .query::<()>(INVALID, ())
+                .query(INVALID, ())
                 .decode_as::<(Int4,)>()
                 .await
                 .unwrap();
@@ -385,7 +386,7 @@ fn mapper_error_stops_decoding_and_allows_a_followup_query() {
     run_with_peer(
         async |client| {
             let mut rows = client
-                .query::<()>(QUERY, ())
+                .query(QUERY, ())
                 .decode_with(|row| {
                     let value = row.try_get::<i32>(0)?;
                     match value {
@@ -407,7 +408,7 @@ fn mapper_error_stops_decoding_and_allows_a_followup_query() {
 
             assert_eq!(
                 client
-                    .execute::<()>("UPDATE items SET value = 1", ())
+                    .execute("UPDATE items SET value = 1", ())
                     .await
                     .unwrap(),
                 Some(1)
@@ -438,7 +439,7 @@ fn an_invalid_row_is_reported_without_calling_the_mapper() {
     run_with_peer(
         async |client| {
             let mut rows = client
-                .query::<()>(QUERY, ())
+                .query(QUERY, ())
                 .decode_with::<(), _>(|_| panic!("mapper received an invalid row"))
                 .await
                 .unwrap();
@@ -463,8 +464,8 @@ fn an_invalid_row_is_reported_without_calling_the_mapper() {
 fn a_query_requires_command_or_empty_query_completion() {
     run_with_peer(
         async |client| {
-            assert_eq!(client.execute::<()>("", ()).await.unwrap(), None);
-            let result = client.execute::<()>("UPDATE items SET value = 1", ()).await;
+            assert_eq!(client.execute("", ()).await.unwrap(), None);
+            let result = client.execute("UPDATE items SET value = 1", ()).await;
             assert!(matches!(
                 result,
                 Err(ExecuteError::Request(RequestError::OutcomeUnknown(end)))
@@ -494,12 +495,12 @@ fn an_invalid_frame_length_retires_the_connection_and_reports_unknown_outcomes()
     run_with_peer(
         async |client| {
             let select = client
-                .query::<()>("SELECT value FROM items", ())
+                .query("SELECT value FROM items", ())
                 .decode_as::<()>()
                 .await
                 .unwrap();
             let update = client
-                .query::<()>("UPDATE items SET value = 1", ())
+                .query("UPDATE items SET value = 1", ())
                 .decode_as::<()>()
                 .await
                 .unwrap();
@@ -572,7 +573,7 @@ fn blocking_collect_all_preserves_the_decode_error_after_completion_or_disconnec
         let mut client = connect_blocking(address);
         for sql in [QUERY, SECOND_QUERY] {
             let error = client
-                .query::<()>(sql, ())
+                .query(sql, ())
                 .decode_with(|row| row.try_get::<String>(0))
                 .unwrap()
                 .collect_all()
@@ -648,6 +649,6 @@ fn a_blocking_prepared_query_reports_a_server_error_after_decoding_a_row() {
         ));
         assert!(rows.next().is_none());
         drop(rows);
-        assert_eq!(client.execute::<()>(NEXT_COMMAND, ()).unwrap(), Some(2));
+        assert_eq!(client.execute(NEXT_COMMAND, ()).unwrap(), Some(2));
     });
 }

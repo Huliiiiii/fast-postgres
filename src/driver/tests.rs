@@ -50,12 +50,12 @@ fn a_full_request_queue_defers_encoding_until_admission() {
 
     for _ in 0..MAX_QUEUED {
         assert!(matches!(
-            pin!(client.query::<()>("SELECT 1", ()).decode_with(|_| Ok(()))).poll(&mut cx),
+            pin!(client.query("SELECT 1", ()).decode_with(|_| Ok(()))).poll(&mut cx),
             Poll::Ready(Ok(_))
         ));
     }
 
-    let mut waiting = pin!(client.execute::<(FailingParameter,)>("SELECT $1", ((),)));
+    let mut waiting = pin!(client.execute_typed::<(FailingParameter,)>("SELECT $1", ((),)));
     assert!(waiting.as_mut().poll(&mut cx).is_pending());
 
     notified.0.store(false, Ordering::Relaxed);
@@ -68,7 +68,7 @@ fn a_full_request_queue_defers_encoding_until_admission() {
     assert!(matches!(
         pin!(
             client
-                .query::<(FailingParameter,)>("SELECT $1", ((),))
+                .query_typed::<(FailingParameter,)>("SELECT $1", ((),))
                 .decode_with(|_| Ok(()))
         )
         .poll(&mut cx),
@@ -83,13 +83,13 @@ fn encoding_failure_releases_request_admission_capacity() {
 
     for _ in 0..MAX_QUEUED {
         assert!(matches!(
-            pin!(client.execute::<(FailingParameter,)>("SELECT $1", ((),))).poll(&mut cx),
+            pin!(client.execute_typed::<(FailingParameter,)>("SELECT $1", ((),))).poll(&mut cx),
             Poll::Ready(Err(ExecuteError::Submission(SubmitError::Encode(_))))
         ));
     }
 
     assert!(matches!(
-        pin!(client.query::<()>("SELECT 1", ()).decode_with(|_| Ok(()))).poll(&mut cx),
+        pin!(client.query("SELECT 1", ()).decode_with(|_| Ok(()))).poll(&mut cx),
         Poll::Ready(Ok(_))
     ));
 }
@@ -98,7 +98,7 @@ fn encoding_failure_releases_request_admission_capacity() {
 fn execute_preserves_the_channel_error_when_completion_is_lost() {
     let (client, mut driver) = client_and_driver();
     let mut cx = Context::from_waker(Waker::noop());
-    let mut execute = pin!(client.execute::<()>("SELECT 1", ()));
+    let mut execute = pin!(client.execute("SELECT 1", ()));
     assert!(execute.as_mut().poll(&mut cx).is_pending());
     drop(driver.request_rx.try_recv().unwrap());
 
@@ -185,7 +185,7 @@ fn transport_errors_preserve_the_io_cause() {
         };
         let (handle, lease, mut driver) = attach(io, |_| pending());
         let client = Client::new(handle, lease);
-        let mut execute = pin!(client.execute::<()>("SELECT 1", ()));
+        let mut execute = pin!(client.execute("SELECT 1", ()));
         assert!(execute.as_mut().poll(&mut cx).is_pending());
         assert!(Pin::new(&mut driver).poll(&mut cx).is_ready());
         let Poll::Ready(Err(error)) = execute.poll(&mut cx) else {
@@ -274,7 +274,7 @@ fn a_queued_request_is_written_while_notices_keep_arriving() {
         assert!(run.as_mut().poll(&mut cx).is_pending());
         assert!(!notified.0.load(Ordering::Relaxed));
 
-        let mut execute = pin!(client.execute::<()>("SELECT 1", ()));
+        let mut execute = pin!(client.execute("SELECT 1", ()));
         let mut client_cx = Context::from_waker(Waker::noop());
         assert!(execute.as_mut().poll(&mut client_cx).is_pending());
         assert!(notified.0.load(Ordering::Relaxed));
@@ -342,7 +342,7 @@ fn canceling_a_blocked_request_prevents_its_write_when_transport_becomes_writabl
     let client = Client::new(handle, lease);
     let mut cx = Context::from_waker(Waker::noop());
 
-    let mut first = pin!(client.execute::<()>("SELECT 1", ()));
+    let mut first = pin!(client.execute("SELECT 1", ()));
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
     let first_request = {
@@ -353,7 +353,7 @@ fn canceling_a_blocked_request_prevents_its_write_when_transport_becomes_writabl
     };
 
     {
-        let mut second = pin!(client.execute::<()>("SELECT 2", ()));
+        let mut second = pin!(client.execute("SELECT 2", ()));
         assert!(second.as_mut().poll(&mut cx).is_pending());
         assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
         assert!(state.lock().unwrap().blocked);

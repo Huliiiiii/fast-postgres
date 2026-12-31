@@ -18,7 +18,7 @@ mod sealed {
 
     use postgres_types::{FromSql, ToSql, Type};
 
-    use super::{BytesMut, Error, IsNull, ParameterTypes};
+    use super::{BytesMut, Error, IsNull, ParameterType, ParameterTypes};
     use crate::wire;
 
     pub trait TypeRepr: 'static {
@@ -31,6 +31,12 @@ mod sealed {
         fn decode(index: usize, raw: Option<&[u8]>) -> Result<Self::Output, wire::DecodeError> {
             wire::decode_value(index, Self::PG_TYPE_REF, raw)
         }
+    }
+
+    pub trait Param<'a>: Sized + Send + Sync {
+        type Marker: ParameterType;
+
+        fn into_value(self) -> <Self::Marker as ParameterType>::Value<'a>;
     }
 
     /// The wire encoder uses this interface to encode values with different parameter markers.
@@ -52,7 +58,7 @@ mod sealed {
 }
 
 use array::ArrayType;
-use sealed::Bind;
+use sealed::{Bind, Param};
 pub(crate) use sealed::{Bindings, Encode, TypeRepr};
 
 /// A marker trait for a PostgreSQL parameter type and its Rust representation.
@@ -65,6 +71,14 @@ pub trait ParameterType: 'static {
     const FORMAT: Format = Format::Binary;
     /// The Rust type of this parameter.
     type Value<'a>: Send + Sync;
+
+    /// Binds a value as this PostgreSQL type.
+    fn bind<'a>(value: Self::Value<'a>) -> Bound<'a, Self>
+    where
+        Self: Sized,
+    {
+        Bound(value)
+    }
 
     /// Appends the value's bytes to `buffer`.
     fn encode(
@@ -81,11 +95,29 @@ pub trait ParameterType: 'static {
     }
 }
 
+/// A single parameter with an explicit PostgreSQL type, created by [`ParameterType::bind`].
+pub struct Bound<'a, T: ParameterType>(T::Value<'a>);
+
+impl<'a, T: ParameterType> Param<'a> for Bound<'a, T> {
+    type Marker = T;
+
+    fn into_value(self) -> T::Value<'a> {
+        self.0
+    }
+}
+
 /// A marker type for a one-dimensional PostgreSQL array of a built-in type.
 ///
 /// Bind as a slice of the element's input type and decode as a `Vec` of its output type.
 /// Use `Array<Nullable<T>>` for nullable elements or `Nullable<Array<T>>` for a nullable array.
 pub struct Array<T>(PhantomData<fn() -> T>);
+
+impl<T: ArrayType> Array<T> {
+    /// Binds a slice as a PostgreSQL array.
+    pub fn bind<'a>(values: &'a [T::Input<'a>]) -> Bound<'a, Self> {
+        <Self as ParameterType>::bind(values)
+    }
+}
 
 impl<T: ArrayType> TypeRepr for Array<T> {
     const PG_TYPE: Type = T::ARRAY_TYPE;
@@ -108,6 +140,17 @@ impl<T: ArrayType> ParameterType for Array<T> {
         buffer: &mut BytesMut,
     ) -> Result<IsNull, Box<dyn Error + Send + Sync>> {
         T::encode_array(value, buffer)
+    }
+}
+
+impl<'a, T: Param<'a>> Param<'a> for &'a [T]
+where
+    T::Marker: ArrayType<Input<'a> = T>,
+{
+    type Marker = Array<T::Marker>;
+
+    fn into_value(self) -> Self {
+        self
     }
 }
 
@@ -137,6 +180,20 @@ macro_rules! builtin_types {
             #[doc = ""]
             #[doc = concat!("Bind as `", stringify!($input), "` and decode as `", stringify!($output), "`.")]
             pub struct $marker;
+
+            impl $marker {
+                pub fn bind<'a>(value: $input) -> Bound<'a, Self> {
+                    <Self as ParameterType>::bind(value)
+                }
+            }
+
+            impl<'a> Param<'a> for $input {
+                type Marker = $marker;
+
+                fn into_value(self) -> Self {
+                    self
+                }
+            }
 
             impl TypeRepr for $marker {
                 const PG_TYPE: Type = Type::$pg;
@@ -281,6 +338,13 @@ for_each_builtin_type!(builtin_types);
 /// A marker type for an optional value.
 pub struct Nullable<T>(PhantomData<fn() -> T>);
 
+impl<T: ParameterType> Nullable<T> {
+    /// Binds an optional value, using SQL `NULL` for `None`.
+    pub fn bind<'a>(value: Option<T::Value<'a>>) -> Bound<'a, Self> {
+        <Self as ParameterType>::bind(value)
+    }
+}
+
 impl<T: ParameterType> ParameterType for Nullable<T> {
     const OID: NonZeroU32 = T::OID;
     const FORMAT: Format = T::FORMAT;
@@ -314,6 +378,14 @@ impl<T: TypeRepr> TypeRepr for Nullable<T> {
     }
 }
 
+impl<'a, T: Param<'a>> Param<'a> for Option<T> {
+    type Marker = Nullable<T::Marker>;
+
+    fn into_value(self) -> Option<<T::Marker as ParameterType>::Value<'a>> {
+        self.map(T::into_value)
+    }
+}
+
 struct Binding<'a, 'value, T: ParameterType>(&'a T::Value<'value>);
 
 impl<T: ParameterType> Bind for Binding<'_, '_, T> {
@@ -330,6 +402,41 @@ pub trait ParameterTypes: sealed::Sealed + 'static {
 
     /// The Rust values accepted for these parameters.
     type Values<'a>: Send + sealed::Encode<Self>;
+}
+
+/// Parameter values in SQL placeholder order.
+///
+/// The client infers parameter types from the Rust types in the tuple.
+/// To specify the PostgreSQL type of a single parameter, call [`ParameterType::bind`] on its marker.
+///
+/// ```no_run
+/// use fast_postgres::params::{Nullable, Text};
+/// use fast_postgres::{Client, QueryError};
+///
+/// async fn query(client: &Client) -> Result<(), QueryError> {
+///     let ids = [1, 2, 3];
+///     let params = (2, ids.as_slice(), Nullable::<Text>::bind(None));
+///     let rows = client
+///         .query("SELECT $1 = ANY($2), $3 IS NULL", params)
+///         .decode_as::<(bool, bool)>()
+///         .await?
+///         .collect_all()
+///         .await?;
+///     assert_eq!(rows, [(true, true)]);
+///     Ok(())
+/// }
+/// ```
+pub trait Params<'a>: Sized + Send {
+    type Types: ParameterTypes;
+
+    /// Returns the values in the same order as the markers in [`Self::Types`].
+    fn into_values(self) -> <Self::Types as ParameterTypes>::Values<'a>;
+}
+
+impl Params<'_> for () {
+    type Types = ();
+
+    fn into_values(self) {}
 }
 
 impl ParameterTypes for () {
@@ -371,6 +478,15 @@ const fn bind_formats(formats: &[i16]) -> &[i16] {
 
 macro_rules! parameter_tuples {
     (@impl $($marker:ident:$value:ident),+) => {
+        impl<'a, $($marker: Param<'a>),+> Params<'a> for ($($marker,)+) {
+            type Types = ($($marker::Marker,)+);
+
+            fn into_values(self) -> <Self::Types as ParameterTypes>::Values<'a> {
+                let ($($value,)+) = self;
+                ($($value.into_value(),)+)
+            }
+        }
+
         impl<$($marker: ParameterType),+> ParameterTypes for ($($marker,)+) {
             const OIDS: &'static [u32] = &[$($marker::OID.get()),+];
             type Values<'a> = ($($marker::Value<'a>,)+);

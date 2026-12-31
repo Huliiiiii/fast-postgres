@@ -29,12 +29,12 @@ fn a_later_query_can_read_a_large_row_and_discard_the_rest_while_an_earlier_resu
     run_with_peer(
         async |client| {
             let mut first = client
-                .query::<()>(FIRST, ())
+                .query(FIRST, ())
                 .decode_with(|row| row.try_get::<i32>(0))
                 .await
                 .unwrap();
             let mut second = client
-                .query::<()>(SECOND, ())
+                .query(SECOND, ())
                 .decode_with(|row| {
                     let value = row.try_get::<&str>(0)?;
                     Ok((value.len(), value.as_bytes().first().copied()))
@@ -86,7 +86,7 @@ fn row_stream_delivers_complete_rows_as_a_fragmented_response_arrives() {
     run_with_peer(
         async |client| {
             let mut rows = client
-                .query::<()>(QUERY, ())
+                .query(QUERY, ())
                 .decode_with(|row| row.try_get::<i32>(0))
                 .await
                 .unwrap();
@@ -182,7 +182,7 @@ fn discard_skips_unread_returning_rows_and_waits_for_the_affected_count() {
     run_with_peer(
         async |client| {
             let mut rows = client
-                .query::<()>(QUERY, ())
+                .query(QUERY, ())
                 .decode_with(|row| {
                     let value = row.try_get::<i32>(0)?;
                     assert_ne!(value, 2, "discard must skip the unread row");
@@ -232,7 +232,7 @@ fn discard_reports_the_update_outcome_after_a_mapper_error() {
             let client = async {
                 let client = connect(address, &driver_tx).await.unwrap();
                 let mut rows = client
-                    .query::<()>(QUERY, ())
+                    .query(QUERY, ())
                     .decode_with(|row| {
                         let value = row.try_get::<i32>(0)?;
                         if value == 2 {
@@ -320,7 +320,7 @@ fn dropping_execute_arms_cleanup_while_the_server_is_silent() {
 
             let mut timer_started = pin!(async { timer_started_rx.await.unwrap() });
             {
-                let mut execution = pin!(client.execute::<()>("UPDATE items SET value = 1", ()));
+                let mut execution = pin!(client.execute("UPDATE items SET value = 1", ()));
                 assert!(futures_util::poll!(execution.as_mut()).is_pending());
                 execute_seen_rx.await.unwrap();
                 assert!(futures_util::poll!(timer_started.as_mut()).is_pending());
@@ -352,13 +352,13 @@ fn dropping_a_queued_query_keeps_its_sql_off_the_socket() {
             rollback_seen_rx.await.unwrap();
 
             let cancelled = client
-                .query::<()>("UPDATE items SET value = 99", ())
+                .query("UPDATE items SET value = 99", ())
                 .decode_as::<()>()
                 .await
                 .unwrap();
             drop(cancelled);
             let sentinel = client
-                .query::<()>("UPDATE items SET value = 2", ())
+                .query("UPDATE items SET value = 2", ())
                 .decode_as::<()>()
                 .await
                 .unwrap();

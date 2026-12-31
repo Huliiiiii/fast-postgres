@@ -54,7 +54,7 @@ impl<'client, 'statement, 'params, P: ParameterTypes> Query<'client, 'statement,
     ///
     /// async fn query(client: &Client) -> Result<(), QueryError> {
     ///     let rows = client
-    ///         .query::<(Int4,)>("SELECT $1, NULL::text", (42,))
+    ///         .query_typed::<(Int4,)>("SELECT $1, NULL::text", (42,))
     ///         .decode_as::<(Int4,)>()
     ///         .await?;
     ///     assert_eq!(rows.try_collect::<Vec<_>>().await?, [(42,)]);

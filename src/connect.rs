@@ -290,7 +290,7 @@ impl StartupConfig {
     ///         smol::spawn(driver).detach();
     ///
     ///         let rows = client
-    ///             .query::<()>("SELECT 42", ())
+    ///             .query("SELECT 42", ())
     ///             .decode_with(|row| row.try_get::<i32>(0))
     ///             .await?;
     ///         assert_eq!(rows.try_collect::<Vec<_>>().await?, [42]);

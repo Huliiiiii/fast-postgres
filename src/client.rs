@@ -15,7 +15,7 @@ use std::future::Future;
 
 use crate::driver;
 use crate::error::{ExecuteError, RequestError};
-use crate::params::ParameterTypes;
+use crate::params::{ParameterTypes, Params};
 
 use self::scope::{QueryStatement, RequestScope};
 
@@ -67,33 +67,66 @@ impl Client {
         self.scope().begin()
     }
 
-    /// Builds a query with explicitly typed parameters.
+    /// Builds a query.
     ///
     /// ```no_run
-    /// use fast_postgres::{Client, QueryError, params::Int4};
-    /// use futures_util::TryStreamExt;
+    /// use fast_postgres::{Client, QueryError};
     ///
     /// async fn query(client: &Client) -> Result<(), QueryError> {
     ///     let rows = client
-    ///         .query::<(Int4,)>("SELECT $1", (42,))
-    ///         .decode_with(|row| row.try_get::<i32>(0))
+    ///         .query("SELECT repeat($1, $2)", ("ab", 3))
+    ///         .decode_as::<(String,)>()
+    ///         .await?
+    ///         .collect_all()
     ///         .await?;
-    ///     assert_eq!(rows.try_collect::<Vec<_>>().await?, [42]);
+    ///     assert_eq!(rows, [(String::from("ababab"),)]);
     ///     Ok(())
     /// }
     /// ```
-    pub fn query<'client, 'sql, 'params, P: ParameterTypes>(
-        &'client self,
+    pub fn query<'sql, 'params, P: Params<'params>>(
+        &self,
+        sql: &'sql str,
+        params: P,
+    ) -> Query<'_, 'sql, 'params, P::Types> {
+        self.query_typed::<P::Types>(sql, params.into_values())
+    }
+
+    /// Builds a query.
+    ///
+    /// ```no_run
+    /// use fast_postgres::params::{Int8, Nullable};
+    /// use fast_postgres::{Client, QueryError};
+    ///
+    /// async fn query(client: &Client) -> Result<(), QueryError> {
+    ///     let rows = client
+    ///         .query_typed::<(Nullable<Int8>, Int8)>("SELECT COALESCE($1, $2)", (None, 42))
+    ///         .decode_as::<(i64,)>()
+    ///         .await?
+    ///         .collect_all()
+    ///         .await?;
+    ///     assert_eq!(rows, [(42,)]);
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn query_typed<'sql, 'params, P: ParameterTypes>(
+        &self,
         sql: &'sql str,
         params: P::Values<'params>,
-    ) -> Query<'client, 'sql, 'params, P> {
+    ) -> Query<'_, 'sql, 'params, P> {
         Query::new(self.scope(), QueryStatement::Text(sql), params)
     }
 
-    /// Executes SQL with the specified parameter types.
-    ///
-    /// Returns the row count from PostgreSQL, or `None` if no count was reported.
-    pub fn execute<P: ParameterTypes>(
+    /// Executes SQL and returns the row count if PostgreSQL reports one.
+    pub fn execute<'params, P: Params<'params>>(
+        &self,
+        sql: &str,
+        params: P,
+    ) -> impl Future<Output = Result<Option<u64>, ExecuteError>> {
+        self.execute_typed::<P::Types>(sql, params.into_values())
+    }
+
+    /// Executes SQL and returns the row count if PostgreSQL reports one.
+    pub fn execute_typed<P: ParameterTypes>(
         &self,
         sql: &str,
         params: P::Values<'_>,
@@ -101,7 +134,7 @@ impl Client {
         self.scope().execute::<P>(sql, params)
     }
 
-    /// Prepares SQL with the parameter types in `P`.
+    /// Prepares a statement for reuse.
     pub fn prepare<P: ParameterTypes>(
         &self,
         sql: &str,
@@ -119,11 +152,8 @@ impl Client {
     ///     let stmt = client.prepare::<(Int4, Nullable<Text>)>("SELECT $1, $2").await?;
     ///     let rows = {
     ///         let name = String::from("Grace");
-    ///         client
-    ///             .query_prepared(&stmt, (42, Some(name.as_str())))
-    ///             .decode_with(|row| {
-    ///                 Ok((row.try_get::<i32>(0)?, row.try_get::<Option<String>>(1)?))
-    ///             })
+    ///         client.query_prepared(&stmt, (42, Some(name.as_str())))
+    ///             .decode_as::<(Int4, Nullable<Text>)>()
     ///             .await?
     ///     };
     ///     assert_eq!(
@@ -133,11 +163,11 @@ impl Client {
     ///     Ok(())
     /// }
     /// ```
-    pub fn query_prepared<'client, 'statement, 'params, P: ParameterTypes>(
-        &'client self,
-        statement: &'statement Statement<P>,
+    pub fn query_prepared<'stmt, 'params, P: ParameterTypes>(
+        &self,
+        statement: &'stmt Statement<P>,
         values: P::Values<'params>,
-    ) -> Query<'client, 'statement, 'params, P> {
+    ) -> Query<'_, 'stmt, 'params, P> {
         Query::new(
             self.scope(),
             QueryStatement::Prepared(&statement.handle),

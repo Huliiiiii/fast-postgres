@@ -55,14 +55,14 @@ async fn prepare<Q: ReadQuery>(
 ) {
     let client = connect(database).await.unwrap();
     let mut rows = client
-        .query::<()>(CHECK_TRANSPORT, ())
+        .query(CHECK_TRANSPORT, ())
         .decode_as::<(Bool,)>()
         .await
         .unwrap();
     let (unix_socket,) = rows.try_next().await.unwrap().unwrap();
     rows.discard().await.unwrap();
     assert_transport(database, "fast-postgres", unix_socket);
-    client.execute::<()>(FORCE_GENERIC_PLAN, ()).await.unwrap();
+    client.execute(FORCE_GENERIC_PLAN, ()).await.unwrap();
     let statement = client.prepare::<(Int4, Int4)>(Q::SQL).await.unwrap();
     (client, statement)
 }
@@ -113,13 +113,13 @@ fn connect_blocking_on<S: Read + Write>(database: &Database, socket: S) -> block
     let config = startup_config(database);
     let mut client = config.connect_blocking_on(socket).unwrap();
     let unix_socket = client
-        .query::<()>(CHECK_TRANSPORT, ())
+        .query(CHECK_TRANSPORT, ())
         .decode_as::<(Bool,)>()
         .unwrap()
         .collect_all()
         .unwrap();
     assert_transport(database, "fast-postgres-blocking", unix_socket[0].0);
-    client.execute::<()>(FORCE_GENERIC_PLAN, ()).unwrap();
+    client.execute(FORCE_GENERIC_PLAN, ()).unwrap();
     client
 }
 

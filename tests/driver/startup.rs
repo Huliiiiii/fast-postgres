@@ -145,7 +145,7 @@ fn a_query_decodes_utf8_without_a_startup_client_encoding_report() {
         let client = async {
             let client = connect(address, &driver_tx).await.unwrap();
             let mut rows = client
-                .query::<()>(QUERY, ())
+                .query(QUERY, ())
                 .decode_with(|row| row.try_get::<String>(0))
                 .await
                 .unwrap();
@@ -286,8 +286,8 @@ fn a_non_utf8_client_encoding_report_leaves_in_flight_outcomes_unknown() {
     run_with_peer(
         async |client| {
             let (set_encoding, update) = futures_util::join!(
-                client.execute::<()>("SET client_encoding TO 'LATIN1'", ()),
-                client.execute::<()>("UPDATE items SET value = 1", ()),
+                client.execute("SET client_encoding TO 'LATIN1'", ()),
+                client.execute("UPDATE items SET value = 1", ()),
             );
             for result in [set_encoding, update] {
                 assert!(matches!(

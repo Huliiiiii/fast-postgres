@@ -6,7 +6,7 @@ use crate::DecodeRow;
 use crate::client::{PrepareError, QueryError, RowDecoder, Statement, TypedDecoder};
 use crate::driver;
 use crate::error::{ExecuteError, RequestError, SubmitError};
-use crate::params::ParameterTypes;
+use crate::params::{ParameterTypes, Params};
 use crate::wire;
 
 /// A PostgreSQL client that runs one command at a time on a blocking transport.
@@ -28,18 +28,27 @@ impl<S: Read + Write> Client<S> {
         self.client.is_closed()
     }
 
-    /// Returns a prepared statement with the PostgreSQL parameter types specified by `P`.
+    /// Prepares a statement for reuse on this connection.
     pub fn prepare<P: ParameterTypes>(&mut self, sql: &str) -> Result<Statement<P>, PrepareError> {
         self.driver.run(self.client.prepare::<P>(sql))
     }
 
-    /// Executes SQL and returns the row count from PostgreSQL, if reported.
-    pub fn execute<P: ParameterTypes>(
+    /// Executes SQL and returns the row count if PostgreSQL reports one.
+    pub fn execute<'params, P: Params<'params>>(
+        &mut self,
+        sql: &str,
+        values: P,
+    ) -> Result<Option<u64>, ExecuteError> {
+        self.execute_typed::<P::Types>(sql, values.into_values())
+    }
+
+    /// Executes SQL and returns the row count if PostgreSQL reports one.
+    pub fn execute_typed<P: ParameterTypes>(
         &mut self,
         sql: &str,
         values: P::Values<'_>,
     ) -> Result<Option<u64>, ExecuteError> {
-        self.driver.run(self.client.execute::<P>(sql, values))
+        self.driver.run(self.client.execute_typed::<P>(sql, values))
     }
 
     /// Executes a prepared statement and returns the row count from PostgreSQL, if reported.
@@ -52,24 +61,33 @@ impl<S: Read + Write> Client<S> {
             .run(self.client.execute_prepared(statement, values))
     }
 
-    /// Builds a query with explicitly typed parameters.
-    pub fn query<'client, 'sql, 'params, P: ParameterTypes>(
-        &'client mut self,
+    /// Builds a query.
+    pub fn query<'sql, 'params, P: Params<'params>>(
+        &mut self,
+        sql: &'sql str,
+        values: P,
+    ) -> Query<'_, 'sql, 'params, S, P::Types> {
+        self.query_typed::<P::Types>(sql, values.into_values())
+    }
+
+    /// Builds a query.
+    pub fn query_typed<'sql, 'params, P: ParameterTypes>(
+        &mut self,
         sql: &'sql str,
         values: P::Values<'params>,
-    ) -> Query<'client, 'sql, 'params, S, P> {
+    ) -> Query<'_, 'sql, 'params, S, P> {
         Query {
+            query: self.client.query_typed::<P>(sql, values),
             driver: &mut self.driver,
-            query: self.client.query::<P>(sql, values),
         }
     }
 
     /// Builds a query from a prepared statement.
-    pub fn query_prepared<'client, 'statement, 'params, P: ParameterTypes>(
-        &'client mut self,
-        statement: &'statement Statement<P>,
+    pub fn query_prepared<'stmt, 'params, P: ParameterTypes>(
+        &mut self,
+        statement: &'stmt Statement<P>,
         values: P::Values<'params>,
-    ) -> Query<'client, 'statement, 'params, S, P> {
+    ) -> Query<'_, 'stmt, 'params, S, P> {
         Query {
             driver: &mut self.driver,
             query: self.client.query_prepared(statement, values),
@@ -109,7 +127,7 @@ impl<'client, S: Read + Write, P: ParameterTypes> Query<'client, '_, '_, S, P> {
     ///
     /// fn query<S: Read + Write>(client: &mut Client<S>) -> Result<(), QueryError> {
     ///     let rows = client
-    ///         .query::<(Int4,)>("SELECT $1, NULL::text", (42,))
+    ///         .query_typed::<(Int4,)>("SELECT $1, NULL::text", (42,))
     ///         .decode_as::<(Int4,)>()?;
     ///     assert_eq!(rows.collect_all()?, [(42,)]);
     ///     Ok(())
@@ -143,9 +161,9 @@ impl<S> Drop for DriverGuard<'_, S> {
 /// use fast_postgres::{blocking::Client, params::Int4};
 ///
 /// fn query(client: &mut Client<std::net::TcpStream>) {
-///     let mut rows = client.query::<()>("SELECT 1", ()).decode_as::<(Int4,)>().unwrap();
+///     let mut rows = client.query("SELECT 1", ()).decode_as::<(Int4,)>().unwrap();
 ///     let _ = rows.next();
-///     client.execute::<()>("SELECT 2", ()).unwrap();
+///     client.execute("SELECT 2", ()).unwrap();
 /// }
 /// ```
 #[must_use = "consume or discard the rows to run the query"]

@@ -45,7 +45,7 @@ fn host_driven_connections_roll_back_and_return_to_the_pool() {
     block_on(async {
         let mut lease = pool.acquire().await.unwrap();
         let pids = lease
-            .query::<()>("SELECT pg_backend_pid()", ())
+            .query("SELECT pg_backend_pid()", ())
             .decode_with(|row| row.try_get::<i32>(0))
             .await
             .unwrap()
@@ -54,17 +54,17 @@ fn host_driven_connections_roll_back_and_return_to_the_pool() {
             .unwrap();
         let pid = pids[0];
         lease
-            .execute::<()>("CREATE TEMP TABLE runtime_test (id int4)", ())
+            .execute("CREATE TEMP TABLE runtime_test (id int4)", ())
             .await
             .unwrap();
         let tx = lease.transaction().await.unwrap();
-        tx.execute::<()>("INSERT INTO runtime_test VALUES (1)", ())
+        tx.execute("INSERT INTO runtime_test VALUES (1)", ())
             .await
             .unwrap();
         drop(tx);
 
         let rows = lease
-            .query::<()>("SELECT count(*) FROM runtime_test", ())
+            .query("SELECT count(*) FROM runtime_test", ())
             .decode_with(|row| row.try_get::<i64>(0))
             .await
             .unwrap()
@@ -76,7 +76,7 @@ fn host_driven_connections_roll_back_and_return_to_the_pool() {
 
         let lease = pool.acquire().await.unwrap();
         let rows = lease
-            .query::<()>(
+            .query(
                 "SELECT pg_backend_pid(), to_regclass('pg_temp.runtime_test') IS NULL",
                 (),
             )
@@ -107,7 +107,7 @@ fn assert_tokio_transport(
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let client = config.connect_tokio().await?;
             let rows = client
-                .query::<()>(
+                .query(
                     "SELECT inet_client_addr() IS NULL, ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
                     (),
                 )

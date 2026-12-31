@@ -20,21 +20,21 @@ use super::{
 fn managed_begin_leaves_an_open_sql_transaction_untouched() {
     run_with_peer(
         async |mut client| {
-            client.execute::<()>("BEGIN", ()).await.unwrap();
+            client.execute("BEGIN", ()).await.unwrap();
             assert!(matches!(
                 client.transaction().await,
                 Err(RequestError::NotDispatched(
                     DispatchFailure::UnmanagedTransactionOpen
                 ))
             ));
-            client.execute::<()>("SELECT 1 / 0", ()).await.unwrap_err();
+            client.execute("SELECT 1 / 0", ()).await.unwrap_err();
             assert!(matches!(
                 client.transaction().await,
                 Err(RequestError::NotDispatched(
                     DispatchFailure::UnmanagedTransactionOpen
                 ))
             ));
-            client.execute::<()>("ROLLBACK", ()).await.unwrap();
+            client.execute("ROLLBACK", ()).await.unwrap();
 
             client
                 .transaction()
@@ -88,7 +88,7 @@ fn cancelled_begin_rolls_back_before_the_connection_resumes_queries() {
 
             rollback_seen_rx.await.unwrap();
             let rows = client
-                .query::<()>("UPDATE items SET value = 1", ())
+                .query("UPDATE items SET value = 1", ())
                 .decode_as::<()>()
                 .await
                 .unwrap();
@@ -134,7 +134,7 @@ fn an_unpolled_commit_keeps_the_transaction_open_until_dropped() {
 
             assert_eq!(
                 client
-                    .execute::<()>("UPDATE items SET value = 1", ())
+                    .execute("UPDATE items SET value = 1", ())
                     .await
                     .unwrap(),
                 Some(1)
@@ -166,7 +166,7 @@ fn parent_commit_is_sent_after_savepoint_creation_fails() {
     run_with_peer(
         async |mut client| {
             let mut parent = client.transaction().await.unwrap();
-            parent.execute::<()>("SELECT 1 / 0", ()).await.unwrap_err();
+            parent.execute("SELECT 1 / 0", ()).await.unwrap_err();
             assert!(matches!(
                 parent.transaction().await,
                 Err(RequestError::Database(error)) if error.code() == "25P02"
@@ -336,7 +336,7 @@ fn an_undispatched_query_reports_the_cleanup_error_that_retired_the_session() {
         async |mut client| {
             drop(client.transaction().await.unwrap());
             let rows = client
-                .query::<()>("SELECT 1", ())
+                .query("SELECT 1", ())
                 .decode_as::<()>()
                 .await
                 .unwrap();
@@ -384,7 +384,7 @@ fn queries_resume_when_a_cancelled_commit_is_rejected() {
             commit_cancelled_tx.send(()).unwrap();
             assert_eq!(
                 client
-                    .execute::<()>("UPDATE items SET value = 1", ())
+                    .execute("UPDATE items SET value = 1", ())
                     .await
                     .unwrap(),
                 Some(1)
@@ -423,16 +423,16 @@ fn returning_a_lease_with_an_open_sql_transaction_closes_the_connection_without_
             let client = async {
                 let pool = single_connection_pool(address, driver_tx);
                 let lease = pool.acquire().await.unwrap();
-                lease.execute::<()>("BEGIN", ()).await.unwrap();
+                lease.execute("BEGIN", ()).await.unwrap();
                 if failed {
-                    lease.execute::<()>(FAILING_SQL, ()).await.unwrap_err();
+                    lease.execute(FAILING_SQL, ()).await.unwrap_err();
                 }
                 drop(lease);
 
                 let fresh = pool.acquire().await.unwrap();
                 assert_eq!(
                     fresh
-                        .execute::<()>("UPDATE items SET value = 1", ())
+                        .execute("UPDATE items SET value = 1", ())
                         .await
                         .unwrap(),
                     Some(1)
@@ -478,12 +478,8 @@ fn returning_a_lease_while_sql_commit_is_in_flight_resets_and_reuses_the_connect
         let client = async {
             let pool = single_connection_pool(address, driver_tx);
             let lease = pool.acquire().await.unwrap();
-            lease.execute::<()>("BEGIN", ()).await.unwrap();
-            let commit = lease
-                .query::<()>("COMMIT", ())
-                .decode_as::<()>()
-                .await
-                .unwrap();
+            lease.execute("BEGIN", ()).await.unwrap();
+            let commit = lease.query("COMMIT", ()).decode_as::<()>().await.unwrap();
             commit_seen_rx.await.unwrap();
             drop(commit);
             drop(lease);
@@ -492,7 +488,7 @@ fn returning_a_lease_while_sql_commit_is_in_flight_resets_and_reuses_the_connect
             let lease = pool.acquire().await.unwrap();
             assert_eq!(
                 lease
-                    .execute::<()>("UPDATE items SET value = 1", ())
+                    .execute("UPDATE items SET value = 1", ())
                     .await
                     .unwrap(),
                 Some(1)
@@ -561,7 +557,7 @@ fn a_failed_pool_reset_releases_capacity_for_a_fresh_connection() {
                 let fresh = fresh.await.unwrap();
                 assert_eq!(
                     fresh
-                        .execute::<()>("UPDATE items SET value = 1", ())
+                        .execute("UPDATE items SET value = 1", ())
                         .await
                         .unwrap(),
                     Some(1)

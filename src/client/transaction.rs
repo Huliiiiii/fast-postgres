@@ -5,7 +5,7 @@ use futures_channel::oneshot;
 
 use crate::driver;
 use crate::error::{ExecuteError, RequestError};
-use crate::params::ParameterTypes;
+use crate::params::{ParameterTypes, Params};
 
 use super::scope::QueryStatement;
 use super::{PrepareError, Query, RequestScope, Statement};
@@ -75,19 +75,35 @@ impl<'a> Transaction<'a> {
         self.scope.begin()
     }
 
-    /// Builds a query with typed parameters.
-    pub fn query<'transaction, 'sql, 'params, P: ParameterTypes>(
-        &'transaction self,
+    /// Builds a query.
+    pub fn query<'sql, 'params, P: Params<'params>>(
+        &self,
+        sql: &'sql str,
+        params: P,
+    ) -> Query<'_, 'sql, 'params, P::Types> {
+        self.query_typed::<P::Types>(sql, params.into_values())
+    }
+
+    /// Builds a query.
+    pub fn query_typed<'sql, 'params, P: ParameterTypes>(
+        &self,
         sql: &'sql str,
         params: P::Values<'params>,
-    ) -> Query<'transaction, 'sql, 'params, P> {
+    ) -> Query<'_, 'sql, 'params, P> {
         Query::new(self.scope, QueryStatement::Text(sql), params)
     }
 
-    /// Executes SQL with the specified parameter types.
-    ///
-    /// Returns the row count from PostgreSQL, or `None` if no count was reported.
-    pub fn execute<P: ParameterTypes>(
+    /// Executes SQL and returns the row count if PostgreSQL reports one.
+    pub fn execute<'params, P: Params<'params>>(
+        &self,
+        sql: &str,
+        params: P,
+    ) -> impl Future<Output = Result<Option<u64>, ExecuteError>> {
+        self.execute_typed::<P::Types>(sql, params.into_values())
+    }
+
+    /// Executes SQL and returns the row count if PostgreSQL reports one.
+    pub fn execute_typed<P: ParameterTypes>(
         &self,
         sql: &str,
         params: P::Values<'_>,
@@ -95,7 +111,7 @@ impl<'a> Transaction<'a> {
         self.scope.execute::<P>(sql, params)
     }
 
-    /// Prepares a statement with typed parameters and returns a handle to it.
+    /// Prepares a statement for reuse.
     pub fn prepare<P: ParameterTypes>(
         &self,
         sql: &str,
@@ -104,11 +120,11 @@ impl<'a> Transaction<'a> {
     }
 
     /// Builds a query from a prepared statement.
-    pub fn query_prepared<'transaction, 'statement, 'params, P: ParameterTypes>(
-        &'transaction self,
-        statement: &'statement Statement<P>,
+    pub fn query_prepared<'stmt, 'params, P: ParameterTypes>(
+        &self,
+        statement: &'stmt Statement<P>,
         values: P::Values<'params>,
-    ) -> Query<'transaction, 'statement, 'params, P> {
+    ) -> Query<'_, 'stmt, 'params, P> {
         Query::new(
             self.scope,
             QueryStatement::Prepared(&statement.handle),

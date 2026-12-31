@@ -32,7 +32,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let client = config.connect_smol().await?;
 
     client
-        .execute::<()>(
+        .execute(
             "CREATE TEMP TABLE example_tasks (id int4 PRIMARY KEY, title text NOT NULL, done bool NOT NULL)",
             (),
         )

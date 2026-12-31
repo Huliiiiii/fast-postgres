@@ -38,7 +38,7 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
             let client = config.connect_smol().await?;
             assert_eq!(
                 client
-                    .query::<()>("SELECT 1::int4", ())
+                    .query("SELECT 1::int4", ())
                     .decode_with(|row| row.try_get::<i32>(0))
                     .await?
                     .try_collect::<Vec<_>>()
@@ -50,7 +50,7 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
             let client = transport::tls_config(ca)?.connect_smol().await?;
             assert_eq!(
                 client
-                    .query::<()>(
+                    .query(
                         "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
                         (),
                     )
@@ -68,7 +68,7 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
             let client = config.connect_smol().await?;
             assert_eq!(
                 client
-                    .query::<()>("SELECT current_user", ())
+                    .query("SELECT current_user", ())
                     .decode_with(|row| row.try_get::<String>(0))
                     .await?
                     .try_collect::<Vec<_>>()
@@ -102,15 +102,15 @@ fn queries_and_prepared_statements_return_typed_values() -> Result<(), Box<dyn s
     block_on(async {
         let client = config().connect_smol().await?;
         let rows = client
-            .query::<(
-                DecimalInt4,
-                Nullable<Int4>,
-                Array<Int4>,
-                Array<Nullable<Text>>,
-                Nullable<Array<Int4>>,
-            )>(
-                "SELECT $1::int4, $2::int4, $3::int4[], $4, $5, true, NULL::text",
-                ("123", None, &[1, 2, 3], &[Some("value"), None], None),
+            .query(
+                "SELECT $1, $2, $3, $4, $5, true, NULL::text",
+                (
+                    DecimalInt4::bind("123"),
+                    Nullable::<Int4>::bind(None),
+                    Array::<Int4>::bind(&[1, 2, 3]),
+                    &[Some("value"), None][..],
+                    None::<&[i32]>,
+                ),
             )
             .decode_as::<(
                 Int4,
@@ -141,7 +141,7 @@ fn queries_and_prepared_statements_return_typed_values() -> Result<(), Box<dyn s
         insta::assert_compact_debug_snapshot!(rows, @r#"[(42, Some("value")), (43, None)]"#);
 
         let rows = client
-            .query::<()>("SELECT n, NULL::text FROM generate_series(1, 2) n", ())
+            .query("SELECT n, NULL::text FROM generate_series(1, 2) n", ())
             .decode_as::<()>()
             .await?
             .try_collect::<Vec<_>>()
@@ -160,7 +160,7 @@ fn fetch_uses_the_current_columns_when_prepared_before_the_cursor_exists()
         let tx = client.transaction().await?;
         let statement = tx.prepare::<()>("FETCH ALL FROM c").await?;
 
-        tx.execute::<()>("DECLARE c CURSOR FOR SELECT 2 AS value", ())
+        tx.execute("DECLARE c CURSOR FOR SELECT 2 AS value", ())
             .await?;
         let rows = tx
             .query_prepared(&statement, ())
@@ -173,8 +173,8 @@ fn fetch_uses_the_current_columns_when_prepared_before_the_cursor_exists()
             .await?;
         assert_eq!(rows, [2]);
 
-        tx.execute::<()>("CLOSE c", ()).await?;
-        tx.execute::<()>(
+        tx.execute("CLOSE c", ()).await?;
+        tx.execute(
             "DECLARE c CURSOR FOR SELECT n AS original_number, n + 10 AS increased_number FROM generate_series(3, 4) n ORDER BY n",
             (),
         )
@@ -249,7 +249,7 @@ fn query_and_execute_preserve_optional_row_counts() -> Result<(), Box<dyn std::e
             ("SELECT 1 WHERE false", Some(0)),
             ("SELECT generate_series(1, 3)", Some(3)),
         ] {
-            assert_eq!(client.execute::<()>(sql, ()).await?, expected, "{sql}");
+            assert_eq!(client.execute(sql, ()).await?, expected, "{sql}");
 
             let statement = client.prepare::<()>(sql).await?;
             assert_eq!(
@@ -258,7 +258,7 @@ fn query_and_execute_preserve_optional_row_counts() -> Result<(), Box<dyn std::e
                 "{sql}"
             );
 
-            let rows = client.query::<()>(sql, ()).decode_with(|_| Ok(())).await?;
+            let rows = client.query(sql, ()).decode_with(|_| Ok(())).await?;
             assert_eq!(rows.discard().await?, expected, "{sql}");
 
             let mut rows = client
@@ -296,7 +296,7 @@ fn queries_accept_large_bytea_parameters_and_deliver_the_following_row()
         let sql = "SELECT CASE i WHEN 1 THEN $1::bytea ELSE decode('01', 'hex') END \
                    FROM generate_series(1, 2) AS i ORDER BY i";
         let rows = client
-            .query::<(Bytea,)>(sql, (&large_payload,))
+            .query_typed::<(Bytea,)>(sql, (&large_payload,))
             .decode_with(|row| row.try_get::<&[u8]>(0).map(<[u8]>::to_vec))
             .await?
             .try_collect::<Vec<_>>()
@@ -314,17 +314,17 @@ fn the_connection_remains_usable_after_large_diagnostics() -> Result<(), Box<dyn
     block_on(timeout(Duration::from_secs(15), async {
         let client = config().connect_smol().await?;
         client
-            .execute::<()>("SET client_min_messages TO NOTICE", ())
+            .execute("SET client_min_messages TO NOTICE", ())
             .await?;
         client
-            .execute::<()>(
+            .execute(
                 "DO $$ BEGIN RAISE NOTICE '%', repeat('n', 9 * 1024 * 1024); END $$",
                 (),
             )
             .await?;
 
         let error = client
-            .execute::<()>(
+            .execute(
                 "DO $$ BEGIN RAISE EXCEPTION '%', repeat('e', 9 * 1024 * 1024); END $$",
                 (),
             )
@@ -335,7 +335,7 @@ fn the_connection_remains_usable_after_large_diagnostics() -> Result<(), Box<dyn
         };
         assert_eq!(error.code(), "P0001");
 
-        client.execute::<()>("SELECT 1", ()).await?;
+        client.execute("SELECT 1", ()).await?;
         Ok(())
     }))
     .expect("large diagnostics must be handled within the deadline")
@@ -347,14 +347,14 @@ fn a_dropped_stream_allows_a_followup_query() -> Result<(), Box<dyn std::error::
     block_on(async {
         let client = config().connect_smol().await?;
         let mut rows = client
-            .query::<()>("SELECT generate_series(1, 100)::int4", ())
+            .query("SELECT generate_series(1, 100)::int4", ())
             .decode_with(|row| row.try_get::<i32>(0))
             .await?;
         assert!(rows.try_next().await?.is_some());
         drop(rows);
         let rows = timeout(Duration::from_secs(5), async {
             client
-                .query::<()>("SELECT 43::int4", ())
+                .query("SELECT 43::int4", ())
                 .decode_with(|row| row.try_get::<i32>(0))
                 .await?
                 .try_collect::<Vec<_>>()
@@ -373,7 +373,7 @@ fn a_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
         let client = config().connect_smol().await?;
-        client.execute::<()>("BEGIN", ()).await?;
+        client.execute("BEGIN", ()).await?;
         let statement = client.prepare::<()>("SELECT 42::int4").await?;
         let rows = client
             .query_prepared(&statement, ())
@@ -384,7 +384,7 @@ fn a_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
         assert_eq!(rows, [42]);
         drop(statement);
 
-        let error = client.execute::<()>("SELECT 1 / 0", ()).await;
+        let error = client.execute("SELECT 1 / 0", ()).await;
         assert!(matches!(
             error,
             Err(ExecuteError::Request(RequestError::Database(error))) if error.code() == "22012"
@@ -395,9 +395,9 @@ fn a_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
             Err(PrepareError::Request(RequestError::Database(error))) if error.code() == "25P02"
         ));
 
-        client.execute::<()>("ROLLBACK", ()).await?;
+        client.execute("ROLLBACK", ()).await?;
         let rows = client
-            .query::<()>("SELECT 43::int4", ())
+            .query("SELECT 43::int4", ())
             .decode_with(|row| row.try_get::<i32>(0))
             .await?
             .try_collect::<Vec<_>>()
@@ -414,19 +414,18 @@ fn nested_rollback_preserves_outer_transaction_and_failed_commit_is_rejected()
     block_on(async {
         let mut client = config().connect_smol().await?;
         client
-            .execute::<()>("CREATE TEMP TABLE txn_test (value int4)", ())
+            .execute("CREATE TEMP TABLE txn_test (value int4)", ())
             .await?;
         let mut tx = client.transaction().await?;
-        tx.execute::<()>("INSERT INTO txn_test VALUES (1)", ())
-            .await?;
+        tx.execute("INSERT INTO txn_test VALUES (1)", ()).await?;
         let nested = tx.transaction().await?;
         nested
-            .execute::<()>("INSERT INTO txn_test VALUES (2)", ())
+            .execute("INSERT INTO txn_test VALUES (2)", ())
             .await?;
         nested.rollback().await?;
         tx.commit().await?;
         let rows = client
-            .query::<()>("SELECT value FROM txn_test", ())
+            .query("SELECT value FROM txn_test", ())
             .decode_with(|row| row.try_get::<i32>(0))
             .await?
             .try_collect::<Vec<_>>()
@@ -434,7 +433,7 @@ fn nested_rollback_preserves_outer_transaction_and_failed_commit_is_rejected()
         assert_eq!(rows, [1]);
         let mut tx = client.transaction().await?;
         assert!(matches!(
-            tx.execute::<()>("SELECT 1 / 0", ()).await,
+            tx.execute("SELECT 1 / 0", ()).await,
             Err(ExecuteError::Request(RequestError::Database(_)))
         ));
         assert!(matches!(
@@ -460,10 +459,10 @@ fn failed_child_commit_releases_locks_and_parent_remains_usable()
         let mut parent = client.transaction().await?;
         let child = parent.transaction().await?;
         child
-            .execute::<()>("SELECT pg_advisory_xact_lock(712346)", ())
+            .execute("SELECT pg_advisory_xact_lock(712346)", ())
             .await?;
         assert!(matches!(
-            child.execute::<()>("SELECT 1 / 0", ()).await,
+            child.execute("SELECT 1 / 0", ()).await,
             Err(ExecuteError::Request(RequestError::Database(_)))
         ));
         let error = child.commit().await.unwrap_err();
@@ -474,7 +473,7 @@ fn failed_child_commit_releases_locks_and_parent_remains_usable()
         timeout(Duration::from_secs(5), async {
             loop {
                 let rows = observer
-                    .query::<()>("SELECT pg_try_advisory_lock(712346)", ())
+                    .query("SELECT pg_try_advisory_lock(712346)", ())
                     .decode_with(|row| row.try_get::<bool>(0))
                     .await?
                     .try_collect::<Vec<_>>()
@@ -488,11 +487,11 @@ fn failed_child_commit_releases_locks_and_parent_remains_usable()
         .await
         .unwrap()?;
         observer
-            .execute::<()>("SELECT pg_advisory_unlock(712346)", ())
+            .execute("SELECT pg_advisory_unlock(712346)", ())
             .await?;
         assert_eq!(
             parent
-                .query::<()>("SELECT 1::int4", ())
+                .query("SELECT 1::int4", ())
                 .decode_with(|row| row.try_get::<i32>(0))
                 .await?
                 .try_collect::<Vec<_>>()
@@ -511,25 +510,22 @@ fn deferred_constraint_errors_are_reported_at_commit_and_connection_recovers()
     block_on(async {
         let mut client = config().connect_smol().await?;
         client
-            .execute::<()>("CREATE TEMP TABLE parent_fk (id int4 PRIMARY KEY)", ())
+            .execute("CREATE TEMP TABLE parent_fk (id int4 PRIMARY KEY)", ())
             .await?;
-        client.execute::<()>("CREATE TEMP TABLE child_fk (id int4 REFERENCES parent_fk(id) DEFERRABLE INITIALLY DEFERRED)", ()).await?;
-        let error = client
-            .execute::<()>("INSERT INTO child_fk VALUES (1)", ())
-            .await;
+        client.execute("CREATE TEMP TABLE child_fk (id int4 REFERENCES parent_fk(id) DEFERRABLE INITIALLY DEFERRED)", ()).await?;
+        let error = client.execute("INSERT INTO child_fk VALUES (1)", ()).await;
         assert!(
             matches!(error, Err(ExecuteError::Request(RequestError::Database(error))) if error.code() == "23503")
         );
         let tx = client.transaction().await?;
-        tx.execute::<()>("INSERT INTO child_fk VALUES (2)", ())
-            .await?;
+        tx.execute("INSERT INTO child_fk VALUES (2)", ()).await?;
         let error = tx.commit().await;
         assert!(
             matches!(error, Err(TransactionError::Request(RequestError::Database(error))) if error.code() == "23503")
         );
         assert_eq!(
             client
-                .query::<()>("SELECT count(*)::int4 FROM child_fk", ())
+                .query("SELECT count(*)::int4 FROM child_fk", ())
                 .decode_with(|row| row.try_get::<i32>(0))
                 .await?
                 .try_collect::<Vec<_>>()
@@ -547,15 +543,15 @@ fn concurrent_inserts_preserve_results_and_transaction_semantics()
     block_on(async {
         let mut client = config().connect_smol().await?;
         client
-            .execute::<()>(
+            .execute(
                 "CREATE TEMP TABLE concurrent_inserts (value int4 UNIQUE)",
                 (),
             )
             .await?;
         let (a, b, c) = futures_util::join!(
-            client.execute::<()>("INSERT INTO concurrent_inserts VALUES (1)", ()),
-            client.execute::<()>("INSERT INTO concurrent_inserts VALUES (1)", ()),
-            client.execute::<()>("INSERT INTO concurrent_inserts VALUES (2)", ())
+            client.execute("INSERT INTO concurrent_inserts VALUES (1)", ()),
+            client.execute("INSERT INTO concurrent_inserts VALUES (1)", ()),
+            client.execute("INSERT INTO concurrent_inserts VALUES (2)", ())
         );
         assert_eq!(a?, Some(1));
         assert!(
@@ -564,9 +560,9 @@ fn concurrent_inserts_preserve_results_and_transaction_semantics()
         assert_eq!(c?, Some(1));
         let tx = client.transaction().await?;
         let (a, b, c) = futures_util::join!(
-            tx.execute::<()>("INSERT INTO concurrent_inserts VALUES (3)", ()),
-            tx.execute::<()>("INSERT INTO concurrent_inserts VALUES (3)", ()),
-            tx.execute::<()>("INSERT INTO concurrent_inserts VALUES (4)", ())
+            tx.execute("INSERT INTO concurrent_inserts VALUES (3)", ()),
+            tx.execute("INSERT INTO concurrent_inserts VALUES (3)", ()),
+            tx.execute("INSERT INTO concurrent_inserts VALUES (4)", ())
         );
         assert_eq!(a?, Some(1));
         assert!(
@@ -580,7 +576,7 @@ fn concurrent_inserts_preserve_results_and_transaction_semantics()
             Err(TransactionError::RolledBack)
         ));
         let rows = client
-            .query::<()>("SELECT value FROM concurrent_inserts ORDER BY value", ())
+            .query("SELECT value FROM concurrent_inserts ORDER BY value", ())
             .decode_with(|row| row.try_get::<i32>(0))
             .await?
             .try_collect::<Vec<_>>()
@@ -597,28 +593,24 @@ fn pool_return_cleans_session_before_reuse() -> Result<(), Box<dyn std::error::E
         let pool = Pool::new(config(), NonZeroUsize::MIN);
         let lease = pool.acquire().await?;
         let pids = lease
-            .query::<()>("SELECT pg_backend_pid()", ())
+            .query("SELECT pg_backend_pid()", ())
             .decode_with(|row| row.try_get::<i32>(0))
             .await?
             .try_collect::<Vec<_>>()
             .await?;
         let pid = pids[0];
         lease
-            .execute::<()>("CREATE TEMP TABLE pool_temp (value int4)", ())
+            .execute("CREATE TEMP TABLE pool_temp (value int4)", ())
             .await?;
-        lease
-            .execute::<()>("SET application_name = 'dirty'", ())
-            .await?;
-        lease
-            .execute::<()>("SELECT pg_advisory_lock(712345)", ())
-            .await?;
+        lease.execute("SET application_name = 'dirty'", ()).await?;
+        lease.execute("SELECT pg_advisory_lock(712345)", ()).await?;
         let statement = lease.prepare::<()>("SELECT 1::int4").await?;
         drop(lease);
         let lease = timeout(Duration::from_secs(5), pool.acquire())
             .await
             .unwrap()?;
         let rows = lease
-            .query::<()>(
+            .query(
                 "SELECT pg_backend_pid(), current_setting('application_name'), to_regclass('pg_temp.pool_temp') IS NULL, NOT EXISTS (SELECT 1 FROM pg_prepared_statements), NOT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory')",
                 (),
             )
@@ -654,7 +646,7 @@ fn a_latin1_database_uses_utf8_and_the_pool_replaces_a_session_that_switches_enc
         let pool = Pool::new(config, NonZeroUsize::MIN);
         let lease = pool.acquire().await?;
         let rows = lease
-            .query::<()>(
+            .query(
                 "SELECT pg_backend_pid(), current_setting('server_encoding'), current_setting('client_encoding'), 'é' AS \"café\"",
                 (),
             )
@@ -675,9 +667,7 @@ fn a_latin1_database_uses_utf8_and_the_pool_replaces_a_session_that_switches_enc
         assert_eq!(client_encoding, "UTF8");
         assert_eq!(text, "é");
 
-        let result = lease
-            .execute::<()>("SET client_encoding TO 'LATIN1'", ())
-            .await;
+        let result = lease.execute("SET client_encoding TO 'LATIN1'", ()).await;
         assert!(matches!(
             result,
             Err(ExecuteError::Request(RequestError::OutcomeUnknown(_)))
@@ -688,7 +678,7 @@ fn a_latin1_database_uses_utf8_and_the_pool_replaces_a_session_that_switches_enc
             .await
             .unwrap()?;
         let rows = fresh
-            .query::<()>("SELECT pg_backend_pid()", ())
+            .query("SELECT pg_backend_pid()", ())
             .decode_with(|row| row.try_get::<i32>(0))
             .await?
             .try_collect::<Vec<_>>()
@@ -738,7 +728,7 @@ fn a_blocking_client_can_reuse_a_statement_after_dropping_or_discarding_rows()
 fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut client = connect_blocking()?;
-    client.execute::<()>("BEGIN", ())?;
+    client.execute("BEGIN", ())?;
     let statement = client.prepare::<()>("SELECT 42::int4, NULL::text")?;
     let rows = client
         .query_prepared(&statement, ())
@@ -747,7 +737,7 @@ fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_queryin
     assert_eq!(rows, [(42,)]);
     drop(statement);
 
-    let error = client.execute::<()>("SELECT 1 / 0", ());
+    let error = client.execute("SELECT 1 / 0", ());
     assert!(matches!(
         error,
         Err(ExecuteError::Request(RequestError::Database(error))) if error.code() == "22012"
@@ -758,9 +748,9 @@ fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_queryin
         Err(PrepareError::Request(RequestError::Database(error))) if error.code() == "25P02"
     ));
 
-    client.execute::<()>("ROLLBACK", ())?;
+    client.execute("ROLLBACK", ())?;
     let rows = client
-        .query::<()>("SELECT 43::int4, NULL::text", ())
+        .query("SELECT 43::int4, NULL::text", ())
         .decode_as::<(Int4,)>()?
         .collect_all()?;
     assert_eq!(rows, [(43,)]);

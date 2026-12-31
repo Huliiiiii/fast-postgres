@@ -288,7 +288,7 @@ fn a_parse_error_during_prepare_leaves_the_connection_usable() {
             ));
             assert_eq!(
                 client
-                    .execute::<()>("UPDATE items SET value = 1", ())
+                    .execute("UPDATE items SET value = 1", ())
                     .await
                     .unwrap(),
                 Some(1)
@@ -324,7 +324,7 @@ fn dropped_statements_close_in_a_pipeline_with_separate_syncs() {
             closes_seen_rx.await.unwrap();
             assert_eq!(
                 client
-                    .execute::<()>("UPDATE items SET value = 3", ())
+                    .execute("UPDATE items SET value = 3", ())
                     .await
                     .unwrap(),
                 Some(3)
