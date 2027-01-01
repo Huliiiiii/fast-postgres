@@ -121,9 +121,7 @@ fn tokio_connections_run_queries_over_tcp_and_unix_sockets()
 -> Result<(), Box<dyn std::error::Error>> {
     assert_tokio_transport(transport::config(), (false, false))?;
     #[cfg(unix)]
-    if let Some(config) = transport::unix_config() {
-        assert_tokio_transport(config, (true, false))?;
-    }
+    assert_tokio_transport(transport::unix_config(), (true, false))?;
     Ok(())
 }
 
@@ -131,7 +129,5 @@ fn tokio_connections_run_queries_over_tcp_and_unix_sockets()
 #[test]
 #[ignore = "requires a PostgreSQL fixture with TLS enabled"]
 fn tokio_connections_run_queries_over_tls() -> Result<(), Box<dyn std::error::Error>> {
-    let ca = std::env::var_os("TINYPG_TEST_CA_DER")
-        .expect("set TINYPG_TEST_CA_DER to the PostgreSQL fixture's CA certificate");
-    assert_tokio_transport(transport::tls_config(ca)?, (false, true))
+    assert_tokio_transport(transport::tls_config()?, (false, true))
 }

@@ -1,0 +1,50 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: nix develop path:./nix#ci -c bash -eo pipefail {0}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: huliiiiii
+          extraPullNames: nix-community
+          authToken: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.CACHIX_AUTH_TOKEN || '' }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('nix/flake.*') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'derive/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('nix/flake.*') }}-
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets --all-features
+      - run: cargo test --manifest-path derive/Cargo.toml
+      - run: cargo test --locked --no-default-features
+      - run: cargo test --locked
+      - name: Check individual features
+        run: |
+          for feature in derive jiff simd-utf8 smol tls tokio; do
+            echo "Checking $feature"
+            cargo check --locked --no-default-features --features "$feature" --all-targets
+          done
+      - run: cargo doc --locked --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: test-postgres

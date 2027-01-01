@@ -10,6 +10,20 @@
     let
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
       pg = pkgs.postgresql_19;
+      testPostgres = pkgs.writeShellApplication {
+        name = "test-postgres";
+        runtimeInputs = [
+          pkgs.coreutils
+          pkgs.python315
+          pg.out
+        ];
+        text = builtins.readFile ./test-postgres.sh;
+      };
+      commonPackages = [
+        pkgs.python315
+        pg.out
+        testPostgres
+      ];
       plotLibs = pkgs.lib.makeLibraryPath [
         pkgs.stdenv.cc.cc.lib
         pkgs.zlib
@@ -17,12 +31,10 @@
     in
     {
       devShells.x86_64-linux.default = pkgs.mkShell {
-        packages = [
+        packages = commonPackages ++ [
           fenix.packages.x86_64-linux.minimal.toolchain
-          pkgs.python315
           pkgs.uv
           pkgs.util-linux
-          pg.out
           pg.dev
           pg.pg_config
         ];
@@ -32,6 +44,17 @@
         shellHook = ''
           export LD_LIBRARY_PATH="$PQ_LIB_DIR:${plotLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         '';
+      };
+
+      devShells.x86_64-linux.ci = pkgs.mkShell {
+        packages = commonPackages ++ [
+          (fenix.packages.x86_64-linux.stable.withComponents [
+            "cargo"
+            "rustc"
+            "rustfmt"
+            "clippy"
+          ])
+        ];
       };
     };
 }

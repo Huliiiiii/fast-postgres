@@ -36,8 +36,8 @@ async fn timeout<T>(duration: Duration, future: impl Future<Output = T>) -> Opti
 fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
         #[cfg(unix)]
-        if let Some(config) = transport::unix_config() {
-            let client = config.connect_smol().await?;
+        {
+            let client = transport::unix_config().connect_smol().await?;
             assert_eq!(
                 client
                     .query("SELECT 1::int4", ())
@@ -48,8 +48,8 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
             );
         }
         #[cfg(feature = "tls")]
-        if let Some(ca) = std::env::var_os("TINYPG_TEST_CA_DER") {
-            let client = transport::tls_config(ca)?.connect_smol().await?;
+        {
+            let client = transport::tls_config()?.connect_smol().await?;
             assert_eq!(
                 client
                     .query(
@@ -62,20 +62,19 @@ fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error
                 [true]
             );
         }
-        if std::env::var_os("TINYPG_TEST_SCRAM").is_some() {
-            let mut config = transport::config();
-            config.startup.user = "fixture_scram".into();
-            config.startup.password = Some("fixture-password".into());
-            let client = config.connect_smol().await?;
-            assert_eq!(
-                client
-                    .query("SELECT current_user", ())
-                    .decode_with(|row| row.try_get::<String>(0))
-                    .collect_all()
-                    .await?,
-                ["fixture_scram"]
-            );
-        }
+
+        let mut config = transport::config();
+        config.startup.user = "fixture_scram".into();
+        config.startup.password = Some("fixture-password".into());
+        let client = config.connect_smol().await?;
+        assert_eq!(
+            client
+                .query("SELECT current_user", ())
+                .decode_with(|row| row.try_get::<String>(0))
+                .collect_all()
+                .await?,
+            ["fixture_scram"]
+        );
         Ok(())
     })
 }
@@ -87,7 +86,7 @@ fn required_channel_binding_accepts_scram_plus_and_rejects_trust()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
         let port = fixture_port();
-        let ca = std::env::var("TINYPG_TEST_CA_PEM")?;
+        let ca = transport::CA_CERT;
         let url = |credentials: &str| {
             Config::from_url(&format!(
                 "postgres://{credentials}@127.0.0.1:{port}/fixture_db?sslrootcert={ca}&channel_binding=require"
