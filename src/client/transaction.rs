@@ -4,7 +4,7 @@ use bytes::Bytes;
 use futures_channel::oneshot;
 
 use crate::driver;
-use crate::error::{ExecuteError, RequestError};
+use crate::error::{DatabaseError, ExecuteError, RequestError};
 use crate::params::{ParameterTypes, Params};
 
 use super::scope::QueryStatement;
@@ -17,6 +17,16 @@ pub enum TransactionError {
     Request(#[from] RequestError),
     #[error("PostgreSQL transaction rolled back instead of committing")]
     RolledBack,
+}
+
+impl TransactionError {
+    #[must_use]
+    pub fn as_database_error(&self) -> Option<&DatabaseError> {
+        match self {
+            Self::Request(error) => error.as_database_error(),
+            Self::RolledBack => None,
+        }
+    }
 }
 
 /// A borrowed PostgreSQL transaction or nested savepoint.

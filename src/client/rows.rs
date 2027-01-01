@@ -11,7 +11,7 @@ use futures_util::Stream;
 use super::scope::{QueryStatement, RequestScope};
 use crate::DecodeRow;
 use crate::driver;
-use crate::error::{ProtocolError, RequestError, SubmitError};
+use crate::error::{DatabaseError, ProtocolError, RequestError, SubmitError};
 use crate::params::ParameterTypes;
 use crate::row_types::sealed::Decode as _;
 use crate::wire;
@@ -39,6 +39,19 @@ pub enum QueryError {
         columns: wire::DecodeError,
     },
 }
+
+impl QueryError {
+    #[must_use]
+    pub fn as_database_error(&self) -> Option<&DatabaseError> {
+        match self {
+            Self::Request(request) | Self::RequestWithColumnError { request, .. } => {
+                request.as_database_error()
+            }
+            Self::Submission(_) | Self::InvalidRow(_) | Self::Decode(_) => None,
+        }
+    }
+}
+
 #[must_use]
 pub struct Query<'client, 'stmt, 'params, P: ParameterTypes, D = ()> {
     scope: RequestScope<'client>,

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use futures_channel::oneshot;
@@ -50,39 +51,79 @@ impl ProtocolError {
 
 /// An error reported by PostgreSQL.
 #[derive(Clone, Debug)]
-pub struct DatabaseError {
-    code: [u8; 5],
-    message: String,
+pub struct DatabaseError(Arc<DatabaseErrorInner>);
+
+#[derive(Debug)]
+pub(crate) struct DatabaseErrorInner {
+    pub(crate) code: [u8; 5],
+    pub(crate) message: String,
+    pub(crate) detail: Option<String>,
+    pub(crate) hint: Option<String>,
+    pub(crate) position: Option<NonZeroU32>,
+    pub(crate) schema: Option<String>,
+    pub(crate) table: Option<String>,
+    pub(crate) column: Option<String>,
+    pub(crate) constraint: Option<String>,
 }
 
 impl DatabaseError {
-    pub(crate) fn new(code: &[u8], message: &[u8]) -> Result<Self, ProtocolError> {
-        let code = <[u8; 5]>::try_from(code).map_err(|_| {
-            ProtocolError::new("SQLSTATE in ErrorResponse must contain exactly five bytes")
-        })?;
-        if !code
-            .iter()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-        {
-            return Err(ProtocolError::new(
-                "SQLSTATE in ErrorResponse must contain only ASCII uppercase letters and digits",
-            ));
-        }
-        Ok(Self {
-            code,
-            message: String::from_utf8_lossy(message).into_owned(),
-        })
+    pub(crate) fn new(inner: DatabaseErrorInner) -> Self {
+        Self(Arc::new(inner))
     }
 
     /// The SQLSTATE reported by PostgreSQL.
     pub fn code(&self) -> &str {
-        std::str::from_utf8(&self.code)
+        std::str::from_utf8(&self.0.code)
             .expect("the validated SQLSTATE should contain only ASCII bytes")
     }
 
     /// The primary error message reported by PostgreSQL.
     pub fn message(&self) -> &str {
-        &self.message
+        &self.0.message
+    }
+
+    /// Additional details PostgreSQL provided about the error.
+    #[must_use]
+    pub fn detail(&self) -> Option<&str> {
+        self.0.detail.as_deref()
+    }
+
+    /// PostgreSQL's suggestion for resolving the error.
+    #[must_use]
+    pub fn hint(&self) -> Option<&str> {
+        self.0.hint.as_deref()
+    }
+
+    /// The error position reported by PostgreSQL in the original query.
+    ///
+    /// PostgreSQL counts characters starting at 1.
+    #[must_use]
+    pub fn position(&self) -> Option<u32> {
+        self.0.position.map(NonZeroU32::get)
+    }
+
+    /// The schema name reported by PostgreSQL.
+    #[must_use]
+    pub fn schema(&self) -> Option<&str> {
+        self.0.schema.as_deref()
+    }
+
+    /// The table name reported by PostgreSQL.
+    #[must_use]
+    pub fn table(&self) -> Option<&str> {
+        self.0.table.as_deref()
+    }
+
+    /// The column name reported by PostgreSQL.
+    #[must_use]
+    pub fn column(&self) -> Option<&str> {
+        self.0.column.as_deref()
+    }
+
+    /// The constraint name reported by PostgreSQL.
+    #[must_use]
+    pub fn constraint(&self) -> Option<&str> {
+        self.0.constraint.as_deref()
     }
 }
 
@@ -200,7 +241,7 @@ pub enum RequestError {
     /// The request may have executed without a confirmed outcome.
     OutcomeUnknown(OutcomeUnknownCause),
     /// PostgreSQL reported an error for this request.
-    Database(Arc<DatabaseError>),
+    Database(DatabaseError),
 }
 
 impl fmt::Display for RequestError {
@@ -219,12 +260,20 @@ impl Error for RequestError {
             Self::NotDispatched(error) => error,
             Self::OutcomeUnknown(OutcomeUnknownCause::SessionEnded(end)) => end,
             Self::OutcomeUnknown(error) => error,
-            Self::Database(error) => error.as_ref(),
+            Self::Database(error) => error,
         })
     }
 }
 
 impl RequestError {
+    #[must_use]
+    pub fn as_database_error(&self) -> Option<&DatabaseError> {
+        match self {
+            Self::Database(error) => Some(error),
+            Self::NotDispatched(_) | Self::OutcomeUnknown(_) => None,
+        }
+    }
+
     pub(crate) fn outcome_unknown(end: SessionEnd) -> Self {
         Self::OutcomeUnknown(OutcomeUnknownCause::SessionEnded(end))
     }
@@ -242,15 +291,9 @@ impl From<DispatchFailure> for RequestError {
     }
 }
 
-impl From<Arc<DatabaseError>> for RequestError {
-    fn from(error: Arc<DatabaseError>) -> Self {
-        Self::Database(error)
-    }
-}
-
 impl From<DatabaseError> for RequestError {
     fn from(error: DatabaseError) -> Self {
-        Self::Database(Arc::new(error))
+        Self::Database(error)
     }
 }
 
@@ -263,4 +306,14 @@ pub enum ExecuteError {
     /// The driver reported a request failure after submission.
     #[error(transparent)]
     Request(#[from] RequestError),
+}
+
+impl ExecuteError {
+    #[must_use]
+    pub fn as_database_error(&self) -> Option<&DatabaseError> {
+        match self {
+            Self::Request(error) => error.as_database_error(),
+            Self::Submission(_) => None,
+        }
+    }
 }

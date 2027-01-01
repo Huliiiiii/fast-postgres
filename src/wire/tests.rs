@@ -74,8 +74,24 @@ fn parse_and_bind_enforce_the_limit_on_the_complete_message() {
 }
 
 #[test]
+fn error_response_preserves_optional_diagnostics() {
+    let (error, _) =
+        parse_error(b"C42703\0Mfailure\0Ddetail\0Hhint\0P12\0p7\0sapp\0titems\0cprice\0\0")
+            .unwrap();
+    assert_eq!(error.detail(), Some("detail"));
+    assert_eq!(error.hint(), Some("hint"));
+    assert_eq!(error.position(), Some(12));
+    assert_eq!(error.schema(), Some("app"));
+    assert_eq!(error.table(), Some("items"));
+    assert_eq!(error.column(), Some("price"));
+    assert_eq!(error.constraint(), None);
+}
+
+#[test]
 fn error_response_rejects_malformed_fields_and_framing() {
     let cases: &[&[u8]] = &[
+        b"C42601\0Mfailure\0P0\0\0",
+        b"C42601\0Mfailure\0Pabc\0\0",
         b"Mfailure\0\0",
         b"C42601\0\0",
         b"C42601\0Mfailure\0",

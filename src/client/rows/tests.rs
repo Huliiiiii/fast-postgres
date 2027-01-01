@@ -4,7 +4,6 @@ use futures_util::{StreamExt, poll};
 use postgres_types::{ToSql, Type};
 
 use super::*;
-use crate::error::DatabaseError;
 use crate::params::Int4;
 
 fn int4_batch(values: &[i32]) -> wire::RowFrames {
@@ -75,7 +74,7 @@ fn collect_all_reports_a_query_error_after_decoding_rows() {
             let mut collect = pin!(rows.collect_all());
             assert!(poll!(&mut collect).is_pending());
 
-            let error = DatabaseError::new(b"22012", b"division by zero").unwrap();
+            let (error, _) = wire::parse_error(b"C22012\0Mdivision by zero\0\0").unwrap();
             tx.send(Err(error.into())).unwrap();
             collect.await
         };
@@ -163,7 +162,7 @@ fn discard_preserves_a_buffered_request_error_after_decoding_fails() {
     block_on(async {
         let (tx, rx) = oneshot::channel();
         let mut rows = Rows::new(rx, |row: wire::Row<'_>| row.try_get::<String>(0));
-        let error = DatabaseError::new(b"22012", b"division by zero").unwrap();
+        let (error, _) = wire::parse_error(b"C22012\0Mdivision by zero\0\0").unwrap();
         assert!(
             tx.send(driver::QueryResponse::Complete {
                 rows: driver::FirstRows {

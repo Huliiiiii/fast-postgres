@@ -4,7 +4,7 @@ use std::sync::Arc;
 use asyncband::mpsc;
 
 use crate::driver;
-use crate::error::{RequestError, SubmitError};
+use crate::error::{DatabaseError, RequestError, SubmitError};
 use crate::params::ParameterTypes;
 use crate::wire;
 
@@ -24,6 +24,16 @@ pub enum PrepareError {
         expected: &'static [u32],
         actual: Vec<u32>,
     },
+}
+
+impl PrepareError {
+    #[must_use]
+    pub fn as_database_error(&self) -> Option<&DatabaseError> {
+        match self {
+            Self::Request(error) => error.as_database_error(),
+            Self::Submission(_) | Self::ParameterTypeMismatch { .. } => None,
+        }
+    }
 }
 
 /// A statement name and the connection lease it belongs to.

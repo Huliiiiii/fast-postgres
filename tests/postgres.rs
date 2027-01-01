@@ -564,7 +564,7 @@ fn concurrent_inserts_preserve_results_and_transaction_semantics()
         let mut client = config().connect_smol().await?;
         client
             .execute(
-                "CREATE TEMP TABLE concurrent_inserts (value int4 UNIQUE)",
+                "CREATE TEMP TABLE concurrent_inserts (value int4 CONSTRAINT unique_value UNIQUE)",
                 (),
             )
             .await?;
@@ -574,9 +574,11 @@ fn concurrent_inserts_preserve_results_and_transaction_semantics()
             client.execute("INSERT INTO concurrent_inserts VALUES (2)", ())
         );
         assert_eq!(a?, Some(1));
-        assert!(
-            matches!(b, Err(ExecuteError::Request(RequestError::Database(error))) if error.code() == "23505")
-        );
+        let error = b.unwrap_err();
+        let database = error.as_database_error().unwrap();
+        assert_eq!(database.code(), "23505");
+        assert_eq!(database.table(), Some("concurrent_inserts"));
+        assert_eq!(database.constraint(), Some("unique_value"));
         assert_eq!(c?, Some(1));
         let tx = client.transaction().await?;
         let (a, b, c) = futures_util::join!(

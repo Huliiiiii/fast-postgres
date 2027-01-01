@@ -4,6 +4,7 @@ pub(crate) mod tests;
 use std::{
     borrow::Cow,
     error::Error,
+    num::NonZeroU32,
     ops::Range,
     str,
     sync::{Arc, Mutex, Weak},
@@ -16,7 +17,7 @@ use postgres_protocol::{
 };
 use postgres_types::{FromSql, Type, WrongType};
 
-use crate::error::{DatabaseError, ProtocolError, SubmitError};
+use crate::error::{DatabaseError, DatabaseErrorInner, ProtocolError, SubmitError};
 use crate::params::Bindings;
 
 pub(crate) const HEADER_LEN: usize = 5;
@@ -673,23 +674,40 @@ impl<'a> RowDescription<'a> {
     }
 }
 
+fn parse_sqlstate(value: &[u8]) -> Result<[u8; 5], ProtocolError> {
+    let code = <[u8; 5]>::try_from(value).map_err(|_| {
+        ProtocolError::new("SQLSTATE in ErrorResponse must contain exactly five bytes")
+    })?;
+    if !code
+        .iter()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        return Err(ProtocolError::new(
+            "SQLSTATE in ErrorResponse must contain only ASCII uppercase letters and digits",
+        ));
+    }
+    Ok(code)
+}
+
 pub(crate) fn parse_error(mut data: &[u8]) -> Result<(DatabaseError, bool), ProtocolError> {
     let mut sqlstate = None;
     let mut message = None;
+    let mut detail = None;
+    let mut hint = None;
+    let mut position = None;
+    let mut schema = None;
+    let mut table = None;
+    let mut column = None;
+    let mut constraint = None;
     let mut fatal = false;
 
-    while let Some((&field, remaining)) = data.split_first() {
+    loop {
+        let Some((&field, remaining)) = data.split_first() else {
+            return Err(ProtocolError::new("unterminated ErrorResponse"));
+        };
         data = remaining;
-
         if field == 0 {
-            if !data.is_empty() {
-                return Err(ProtocolError::new("trailing data in ErrorResponse"));
-            }
-            let sqlstate =
-                sqlstate.ok_or(ProtocolError::new("missing SQLSTATE in ErrorResponse"))?;
-            let message = message.ok_or(ProtocolError::new("missing message in ErrorResponse"))?;
-            let error = DatabaseError::new(sqlstate, message)?;
-            return Ok((error, fatal));
+            break;
         }
 
         let value =
@@ -698,11 +716,43 @@ pub(crate) fn parse_error(mut data: &[u8]) -> Result<(DatabaseError, bool), Prot
         match field {
             b'C' => sqlstate = Some(value),
             b'M' => message = Some(value),
+            b'D' => detail = Some(value),
+            b'H' => hint = Some(value),
+            b'P' => {
+                let offset = str::from_utf8(value)
+                    .ok()
+                    .and_then(|s| s.parse::<NonZeroU32>().ok())
+                    .ok_or_else(|| ProtocolError::new("invalid position in ErrorResponse"))?;
+                position = Some(offset);
+            }
+            b's' => schema = Some(value),
+            b't' => table = Some(value),
+            b'c' => column = Some(value),
+            b'n' => constraint = Some(value),
             b'V' if matches!(value, b"FATAL" | b"PANIC") => fatal = true,
             _ => {}
         }
     }
-    Err(ProtocolError::new("unterminated ErrorResponse"))
+
+    if !data.is_empty() {
+        return Err(ProtocolError::new("trailing data in ErrorResponse"));
+    }
+    let sqlstate = sqlstate.ok_or(ProtocolError::new("missing SQLSTATE in ErrorResponse"))?;
+    let message = message.ok_or(ProtocolError::new("missing message in ErrorResponse"))?;
+
+    let text = |value: &[u8]| String::from_utf8_lossy(value).into_owned();
+    let error = DatabaseError::new(DatabaseErrorInner {
+        code: parse_sqlstate(sqlstate)?,
+        message: text(message),
+        detail: detail.map(text),
+        hint: hint.map(text),
+        position,
+        schema: schema.map(text),
+        table: table.map(text),
+        column: column.map(text),
+        constraint: constraint.map(text),
+    });
+    Ok((error, fatal))
 }
 
 pub(crate) fn parse_parameter_oids(
