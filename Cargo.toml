@@ -2,6 +2,9 @@
 name = "tinypg"
 version = "0.1.0"
 edition = "2024"
+description = "A fast, resource-efficient PostgreSQL driver for Rust with an ergonomic API"
+repository = "https://github.com/Huliiiiii/tinypg"
+license = "MIT OR Apache-2.0"
 
 [features]
 default = ["simd-utf8"]

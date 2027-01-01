@@ -2,6 +2,9 @@
 name = "tinypg-derive"
 version = "0.1.0"
 edition = "2024"
+description = "Derive macro for tinypg::DecodeRow"
+repository = "https://github.com/Huliiiiii/tinypg"
+license = "MIT OR Apache-2.0"
 
 [lib]
 proc-macro = true
