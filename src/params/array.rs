@@ -4,7 +4,7 @@ use std::mem::MaybeUninit;
 use std::num::NonZeroU32;
 
 use bytes::{Buf, BufMut, BytesMut};
-use postgres_types::{IsNull, Type};
+use postgres_types::{IsNull, ToSql, Type};
 
 use super::{Bool, Bytea, Float4, Float8, Int2, Int4, Int8, Nullable, Text, TypeRepr};
 
@@ -20,7 +20,9 @@ pub trait ArrayType: TypeRepr + Sized {
     fn encode_array(
         values: &[Self::Input<'_>],
         buffer: &mut BytesMut,
-    ) -> Result<IsNull, Box<dyn Error + Send + Sync>>;
+    ) -> Result<IsNull, Box<dyn Error + Send + Sync>> {
+        values.to_sql(&Self::ARRAY_TYPE, buffer)
+    }
 
     fn decode_array(
         index: usize,
@@ -527,7 +529,7 @@ macro_rules! array_types {
         $marker:ident {
             array_type: $array_pg:ident,
             array_oid: $array_oid:literal,
-            encode: $encoder:ident,
+            $(encode: $encoder:ident,)?
             $(decode_nullable: $decoder:ident,)?
         }
     )+) => {
@@ -536,24 +538,28 @@ macro_rules! array_types {
                 const ARRAY_TYPE: Type = Type::$array_pg;
                 const ARRAY_OID: NonZeroU32 = NonZeroU32::new($array_oid).unwrap();
 
-                fn encode_array(
-                    values: &[Self::Input<'_>],
-                    buffer: &mut BytesMut,
-                ) -> Result<IsNull, Box<dyn Error + Send + Sync>> {
-                    $encoder(values.iter().map(Some), buffer, Self::PG_TYPE_REF)
-                }
+                $(
+                    fn encode_array(
+                        values: &[Self::Input<'_>],
+                        buffer: &mut BytesMut,
+                    ) -> Result<IsNull, Box<dyn Error + Send + Sync>> {
+                        $encoder(values.iter().map(Some), buffer, Self::PG_TYPE_REF)
+                    }
+                )?
             }
 
             impl ArrayType for Nullable<$marker> {
                 const ARRAY_TYPE: Type = $marker::ARRAY_TYPE;
                 const ARRAY_OID: NonZeroU32 = $marker::ARRAY_OID;
 
-                fn encode_array(
-                    values: &[Self::Input<'_>],
-                    buffer: &mut BytesMut,
-                ) -> Result<IsNull, Box<dyn Error + Send + Sync>> {
-                    $encoder(values.iter().map(Option::as_ref), buffer, Self::PG_TYPE_REF)
-                }
+                $(
+                    fn encode_array(
+                        values: &[Self::Input<'_>],
+                        buffer: &mut BytesMut,
+                    ) -> Result<IsNull, Box<dyn Error + Send + Sync>> {
+                        $encoder(values.iter().map(Option::as_ref), buffer, Self::PG_TYPE_REF)
+                    }
+                )?
 
                 $(
                     fn decode_array(
@@ -568,8 +574,8 @@ macro_rules! array_types {
     };
 }
 
-#[cfg(feature = "jiff")]
-use array_types;
+#[cfg(any(feature = "jiff", feature = "uuid"))]
+pub(super) use array_types;
 
 array_types! {
     Text {

@@ -1,8 +1,24 @@
+//! PostgreSQL type markers for parameters and result columns.
+//!
+//! To specify a parameter's PostgreSQL type, call `T::bind(value)` on the type's marker `T`.
+//! For example, `Int8::bind(42)` binds `42` as `bigint`.
+//!
+//! # UUID (`uuid` feature)
+//!
+//! | PostgreSQL type | Default binding | Marker | Decodes as   |
+//! | --------------- | --------------- | ------ | ------------ |
+//! | `uuid`          | `uuid::Uuid`    | `Uuid` | `uuid::Uuid` |
+
 mod array;
 #[cfg(feature = "jiff")]
 mod jiff;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "uuid")]
+mod uuid;
+
+#[cfg(feature = "uuid")]
+pub use uuid::Uuid;
 
 use std::error::Error;
 use std::marker::PhantomData;
@@ -228,112 +244,117 @@ macro_rules! builtin_types {
                     $size_hint
                 }
             }
+
+            #[cfg(test)]
+            pastey::paste! {
+                #[test]
+                fn [<mapping_ $marker:snake>]() {
+                    use $crate::params::{Array, tests::assert_builtin_type_mapping};
+
+                    assert_builtin_type_mapping::<$marker>();
+                    assert_builtin_type_mapping::<Array<$marker>>();
+                }
+            }
         )+
     };
 }
 
-macro_rules! for_each_builtin_type {
-    ($define:ident) => {
-        $define! {
-            Bool {
-                pg_type: BOOL,
-                oid: 16,
-                input: bool,
-                output: bool,
-                size_hint: |_| 1,
-            }
-            Int2 {
-                pg_type: INT2,
-                oid: 21,
-                input: i16,
-                output: i16,
-                size_hint: |_| 2,
-            }
-            Int4 {
-                pg_type: INT4,
-                oid: 23,
-                input: i32,
-                output: i32,
-                size_hint: |_| 4,
-            }
-            Int8 {
-                pg_type: INT8,
-                oid: 20,
-                input: i64,
-                output: i64,
-                size_hint: |_| 8,
-            }
-            Float4 {
-                pg_type: FLOAT4,
-                oid: 700,
-                input: f32,
-                output: f32,
-                size_hint: |_| 4,
-            }
-            Float8 {
-                pg_type: FLOAT8,
-                oid: 701,
-                input: f64,
-                output: f64,
-                size_hint: |_| 8,
-            }
-            Text {
-                pg_type: TEXT,
-                oid: 25,
-                input: &'a str,
-                output: String,
-                size_hint: |value| value.len(),
-                #[cfg(feature = "simd-utf8")]
-                decode: decode_text,
-            }
-            Bytea {
-                pg_type: BYTEA,
-                oid: 17,
-                input: &'a [u8],
-                output: Vec<u8>,
-                size_hint: |value| value.len(),
-            }
-        }
+#[cfg(feature = "uuid")]
+use builtin_types;
 
-        #[cfg(feature = "jiff")]
-        $define! {
-            Date {
-                pg_type: DATE,
-                oid: 1082,
-                input: ::jiff::civil::Date,
-                output: ::jiff::civil::Date,
-                size_hint: |_| 4,
-            }
-            Time {
-                pg_type: TIME,
-                oid: 1083,
-                input: ::jiff::civil::Time,
-                output: ::jiff::civil::Time,
-                size_hint: |_| 8,
-            }
-            Timestamp {
-                pg_type: TIMESTAMP,
-                oid: 1114,
-                input: ::jiff::civil::DateTime,
-                output: ::jiff::civil::DateTime,
-                size_hint: |_| 8,
-            }
-            Timestamptz {
-                pg_type: TIMESTAMPTZ,
-                oid: 1184,
-                input: ::jiff::Timestamp,
-                output: ::jiff::Timestamp,
-                size_hint: |_| 8,
-                decode: jiff::decode_timestamptz,
-            }
-        }
-    };
+builtin_types! {
+    Bool {
+        pg_type: BOOL,
+        oid: 16,
+        input: bool,
+        output: bool,
+        size_hint: |_| 1,
+    }
+    Int2 {
+        pg_type: INT2,
+        oid: 21,
+        input: i16,
+        output: i16,
+        size_hint: |_| 2,
+    }
+    Int4 {
+        pg_type: INT4,
+        oid: 23,
+        input: i32,
+        output: i32,
+        size_hint: |_| 4,
+    }
+    Int8 {
+        pg_type: INT8,
+        oid: 20,
+        input: i64,
+        output: i64,
+        size_hint: |_| 8,
+    }
+    Float4 {
+        pg_type: FLOAT4,
+        oid: 700,
+        input: f32,
+        output: f32,
+        size_hint: |_| 4,
+    }
+    Float8 {
+        pg_type: FLOAT8,
+        oid: 701,
+        input: f64,
+        output: f64,
+        size_hint: |_| 8,
+    }
+    Text {
+        pg_type: TEXT,
+        oid: 25,
+        input: &'a str,
+        output: String,
+        size_hint: |value| value.len(),
+        #[cfg(feature = "simd-utf8")]
+        decode: decode_text,
+    }
+    Bytea {
+        pg_type: BYTEA,
+        oid: 17,
+        input: &'a [u8],
+        output: Vec<u8>,
+        size_hint: |value| value.len(),
+    }
 }
 
-#[cfg(test)]
-use for_each_builtin_type;
-
-for_each_builtin_type!(builtin_types);
+#[cfg(feature = "jiff")]
+builtin_types! {
+    Date {
+        pg_type: DATE,
+        oid: 1082,
+        input: ::jiff::civil::Date,
+        output: ::jiff::civil::Date,
+        size_hint: |_| 4,
+    }
+    Time {
+        pg_type: TIME,
+        oid: 1083,
+        input: ::jiff::civil::Time,
+        output: ::jiff::civil::Time,
+        size_hint: |_| 8,
+    }
+    Timestamp {
+        pg_type: TIMESTAMP,
+        oid: 1114,
+        input: ::jiff::civil::DateTime,
+        output: ::jiff::civil::DateTime,
+        size_hint: |_| 8,
+    }
+    Timestamptz {
+        pg_type: TIMESTAMPTZ,
+        oid: 1184,
+        input: ::jiff::Timestamp,
+        output: ::jiff::Timestamp,
+        size_hint: |_| 8,
+        decode: jiff::decode_timestamptz,
+    }
+}
 
 /// A marker type for an optional value.
 pub struct Nullable<T>(PhantomData<fn() -> T>);

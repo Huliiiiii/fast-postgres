@@ -40,7 +40,7 @@ jobs:
       - run: cargo test --locked
       - name: Check individual features
         run: |
-          for feature in derive jiff simd-utf8 smol tls tokio; do
+          for feature in derive jiff simd-utf8 smol tls tokio uuid; do
             echo "Checking $feature"
             cargo check --locked --no-default-features --features "$feature" --all-targets
           done

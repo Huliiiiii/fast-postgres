@@ -54,6 +54,9 @@ macro_rules! rust_column_types {
     };
 }
 
+#[cfg(feature = "uuid")]
+pub(crate) use rust_column_types;
+
 rust_column_types! {
     bool => Bool,
     i16 => Int2,
