@@ -6,6 +6,9 @@ description = "A fast, resource-efficient PostgreSQL driver for Rust with an erg
 repository = "https://github.com/Huliiiiii/tinypg"
 license = "MIT OR Apache-2.0"
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["simd-utf8"]
 blocking = ["dep:iri-string", "dep:percent-encoding", "dep:socket2"]
