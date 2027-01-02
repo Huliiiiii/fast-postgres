@@ -33,6 +33,44 @@ async fn timeout<T>(duration: Duration, future: impl Future<Output = T>) -> Opti
 
 #[test]
 #[ignore = "requires a PostgreSQL fixture"]
+fn optional_returns_only_the_first_row() -> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let client = config().connect_smol().await?;
+        let query = |sql| {
+            client
+                .query(sql, ())
+                .decode_as::<(Option<i32>,)>()
+                .optional()
+        };
+
+        assert_eq!(query("SELECT 1 WHERE false").await?, None);
+        assert_eq!(query("SELECT NULL::int4").await?, Some((None,)));
+        assert_eq!(query("VALUES (1), (2) ORDER BY 1").await?, Some((Some(1),)));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a PostgreSQL fixture"]
+fn optional_reports_errors_after_the_first_row() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = connect_blocking()?;
+    let mut decoded = 0;
+    let error = client
+        .query("SELECT 1 / (3 - n) FROM generate_series(1, 3) AS n", ())
+        .decode_with(|row| {
+            decoded += 1;
+            row.try_get::<i32>(0)
+        })
+        .optional()
+        .unwrap_err();
+
+    assert_eq!(decoded, 1);
+    assert_eq!(error.as_database_error().unwrap().code(), "22012");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a PostgreSQL fixture"]
 fn unix_tls_and_scram_connections_work() -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
         #[cfg(unix)]

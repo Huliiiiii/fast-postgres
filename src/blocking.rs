@@ -167,6 +167,22 @@ impl<'client, S: Read + Write, P: ParameterTypes, D: RowDecoder> Query<'client, 
         })
     }
 
+    /// Runs the query and returns the first row, or `None` if there are no rows.
+    ///
+    /// The client skips any remaining rows without decoding them and waits
+    /// for the query to finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - The client cannot submit the query or read the response.
+    /// - PostgreSQL reports an error, even after sending the first row.
+    /// - The result columns do not match the decoder, or the first row cannot be decoded.
+    pub fn optional(self) -> Result<Option<D::Output>, QueryError> {
+        self.driver.run(self.query.optional())
+    }
+
     /// Runs the query and collects all decoded rows in order.
     ///
     /// # Errors

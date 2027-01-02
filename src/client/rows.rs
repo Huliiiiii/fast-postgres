@@ -6,7 +6,7 @@ use std::task::{Context, Poll, ready};
 
 use asyncband::mpsc;
 use futures_channel::oneshot;
-use futures_util::Stream;
+use futures_util::{Stream, TryStreamExt};
 
 use super::scope::{QueryStatement, RequestScope};
 use crate::DecodeRow;
@@ -150,6 +150,28 @@ impl<'client, P: ParameterTypes, D: RowDecoder> Query<'client, '_, '_, P, D> {
     pub fn submit(self) -> impl Future<Output = Result<Rows<'client, D>, SubmitError>> {
         let submission = self.scope.submit_query::<P>(self.statement, self.values);
         async move { Ok(Rows::new(submission.await?, self.decoder)) }
+    }
+
+    /// Runs the query and returns the first row, or `None` if there are no rows.
+    ///
+    /// The client skips any remaining rows without decoding them and waits
+    /// for the query to finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - The client cannot submit the query or read the response.
+    /// - PostgreSQL reports an error, even after sending the first row.
+    /// - The result columns do not match the decoder, or the first row cannot be decoded.
+    pub fn optional(self) -> impl Future<Output = Result<Option<D::Output>, QueryError>> {
+        let submission = self.submit();
+        async move {
+            let mut rows = submission.await?;
+            let first = rows.try_next().await;
+            rows.discard().await?;
+            first
+        }
     }
 
     /// Submits the query and collects all decoded rows in order.
