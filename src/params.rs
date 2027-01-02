@@ -5,16 +5,26 @@
 //!
 //! # UUID (`uuid` feature)
 //!
-//! | PostgreSQL type | Default binding | Marker | Decodes as   |
-//! | --------------- | --------------- | ------ | ------------ |
-//! | `uuid`          | `uuid::Uuid`    | `Uuid` | `uuid::Uuid` |
+//! | PostgreSQL type | Default binding | Marker         | Decodes as   |
+//! | --------------- | --------------- | -------------- | ------------ |
+//! | `uuid`          | `uuid::Uuid`    | `params::Uuid` | `uuid::Uuid` |
 //!
 //! # JSON (`serde-json` feature)
 //!
-//! | PostgreSQL type | Default binding      | Marker  | Decodes as          |
-//! | --------------- | -------------------- | ------- | ------------------- |
-//! | `json`          | —                    | `Json`  | `serde_json::Value` |
-//! | `jsonb`         | `&serde_json::Value` | `Jsonb` | `serde_json::Value` |
+//! | PostgreSQL type | Default binding      | Marker          | Decodes as          |
+//! | --------------- | -------------------- | --------------- | ------------------- |
+//! | `json`          | —                    | `params::Json`  | `serde_json::Value` |
+//! | `jsonb`         | `&serde_json::Value` | `params::Jsonb` | `serde_json::Value` |
+//!
+//! # Time (`time` feature)
+//!
+//! | PostgreSQL type | Default binding           | Marker                            | Decodes as                |
+//! | --------------- | ------------------------- | --------------------------------- | ------------------------- |
+//! | `date`          | `time::Date`              | `params::time::Date`              | `time::Date`              |
+//! | `time`          | `time::Time`              | `params::time::Time`              | `time::Time`              |
+//! | `timestamp`     | `time::PrimitiveDateTime` | `params::time::PrimitiveDateTime` | `time::PrimitiveDateTime` |
+//! | `timestamptz`   | `time::OffsetDateTime`    | `params::time::OffsetDateTime`    | `time::OffsetDateTime`    |
+//! | `timestamptz`   | `time::UtcDateTime`       | `params::time::UtcDateTime`       | `time::UtcDateTime`       |
 
 mod array;
 #[cfg(feature = "jiff")]
@@ -23,6 +33,8 @@ mod jiff;
 mod json;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "time")]
+pub mod time;
 #[cfg(feature = "uuid")]
 mod uuid;
 
@@ -275,10 +287,9 @@ macro_rules! builtin_types {
     };
 }
 
-#[cfg(any(feature = "serde-json", feature = "uuid"))]
 use builtin_types;
 
-builtin_types! {
+self::builtin_types! {
     Bool {
         pg_type: BOOL,
         oid: 16,
@@ -340,7 +351,7 @@ builtin_types! {
 }
 
 #[cfg(feature = "jiff")]
-builtin_types! {
+self::builtin_types! {
     Date {
         pg_type: DATE,
         oid: 1082,

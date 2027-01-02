@@ -13,6 +13,7 @@ jiff = ["dep:jiff", "postgres-types/with-jiff-1"]
 serde-json = ["dep:serde_json", "postgres-types/with-serde_json-1"]
 simd-utf8 = ["dep:simdutf8"]
 smol = ["dep:iri-string", "dep:percent-encoding", "dep:smol"]
+time = ["dep:time", "postgres-types/with-time-0_3"]
 tls = [
     "dep:const-oid",
     "dep:futures-rustls",
@@ -49,6 +50,7 @@ smol = { version = "2", optional = true }
 spki = { version = "0.8.1", optional = true }
 serde_json = { version = "1.0.158", optional = true }
 thiserror = "2"
+time = { version = "0.3.55", default-features = false, optional = true }
 tinypg-derive = { version = "0.1.0", path = "derive", optional = true }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "time"], optional = true }
 tokio-util = { version = "0.7.20", default-features = false, features = ["compat"], optional = true }

@@ -1,11 +1,12 @@
 #![cfg(feature = "smol")]
 
+#[path = "fixtures/blocking.rs"]
+mod blocking;
 mod fixtures;
 #[path = "fixtures/transport.rs"]
 mod transport;
 
 use std::future::Future;
-use std::net::TcpStream;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
@@ -18,9 +19,10 @@ use tinypg::Config;
 use tinypg::error::{DispatchFailure, ExecuteError, RequestError, SubmitError};
 use tinypg::params::{Array, Bytea, Int4, Nullable, ParameterType, Text};
 use tinypg::postgres_types::{Format, IsNull};
-use tinypg::{DecodeErrorKind, PrepareError, QueryError, TransactionError, blocking};
+use tinypg::{DecodeErrorKind, PrepareError, QueryError, TransactionError};
 
-use fixtures::{fixture_port, startup_config};
+#[cfg(feature = "tls")]
+use fixtures::fixture_port;
 use transport::config;
 
 async fn timeout<T>(duration: Duration, future: impl Future<Output = T>) -> Option<T> {
@@ -53,7 +55,7 @@ fn optional_returns_only_the_first_row() -> Result<(), Box<dyn std::error::Error
 #[test]
 #[ignore = "requires a PostgreSQL fixture"]
 fn optional_reports_errors_after_the_first_row() -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = connect_blocking()?;
+    let mut client = blocking::connect()?;
     let mut decoded = 0;
     let error = client
         .query("SELECT 1 / (3 - n) FROM generate_series(1, 3) AS n", ())
@@ -745,16 +747,11 @@ fn a_latin1_database_uses_utf8_and_the_pool_replaces_a_session_that_switches_enc
     })
 }
 
-fn connect_blocking() -> Result<blocking::Client<TcpStream>, Box<dyn std::error::Error>> {
-    let socket = TcpStream::connect(("127.0.0.1", fixture_port()))?;
-    Ok(startup_config().connect_blocking_on(socket)?)
-}
-
 #[test]
 #[ignore = "requires a PostgreSQL fixture"]
 fn a_blocking_client_can_reuse_a_statement_after_dropping_or_discarding_rows()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = connect_blocking()?;
+    let mut client = blocking::connect()?;
     let statement = client.prepare::<(Int4,)>("SELECT generate_series(1, $1)")?;
 
     let mut rows = client
@@ -787,7 +784,7 @@ fn a_blocking_client_can_reuse_a_statement_after_dropping_or_discarding_rows()
 #[ignore = "requires a PostgreSQL fixture"]
 fn a_blocking_client_can_roll_back_a_failed_sql_transaction_and_continue_querying()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = connect_blocking()?;
+    let mut client = blocking::connect()?;
     client.execute("BEGIN", ())?;
     let statement = client.prepare::<()>("SELECT 42::int4, NULL::text")?;
     let rows = client

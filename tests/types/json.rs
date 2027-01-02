@@ -1,24 +1,14 @@
-#![cfg(feature = "serde-json")]
-
-mod fixtures;
-
 use std::error::Error;
-use std::net::TcpStream;
 
-use tinypg::{blocking, params};
+use serde_json::{Value, json};
+use tinypg::params::{Array, Json};
 
-fn connect() -> Result<blocking::Client<TcpStream>, Box<dyn Error>> {
-    let socket = TcpStream::connect(("127.0.0.1", fixtures::fixture_port()))?;
-    Ok(fixtures::startup_config().connect_blocking_on(socket)?)
-}
+use crate::blocking;
 
 #[test]
 #[ignore = "requires a PostgreSQL fixture"]
 fn values_bind_as_jsonb_unless_marked_as_json() -> Result<(), Box<dyn Error>> {
-    use params::{Array, Json};
-    use serde_json::json;
-
-    let mut client = connect()?;
+    let mut client = blocking::connect()?;
     let value = json!(42);
     let values = [&value];
     let (types,) = client
@@ -42,9 +32,7 @@ fn values_bind_as_jsonb_unless_marked_as_json() -> Result<(), Box<dyn Error>> {
 #[test]
 #[ignore = "requires a PostgreSQL fixture"]
 fn values_decode_both_json_formats_and_distinguish_sql_null() -> Result<(), Box<dyn Error>> {
-    use serde_json::{Value, json};
-
-    let mut client = connect()?;
+    let mut client = blocking::connect()?;
     let (json_null, sql_null, value, json_array, jsonb_array) = client
         .query(
             "SELECT 'null'::json, NULL::json, '42'::jsonb,

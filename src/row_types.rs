@@ -47,27 +47,26 @@ impl<T: ColumnType> ColumnType for Option<T> {
 }
 
 macro_rules! rust_column_types {
-    ($($rust:ty => $marker:ident),+ $(,)?) => {
+    ($($rust:ty => $($marker:ident)::+),+ $(,)?) => {
         $(
             impl ColumnType for $rust {
-                type Repr = params::$marker;
+                type Repr = params::$($marker)::+;
             }
 
             impl ColumnType for Vec<$rust> {
-                type Repr = Array<params::$marker>;
+                type Repr = Array<params::$($marker)::+>;
             }
 
             impl ColumnType for Vec<Option<$rust>> {
-                type Repr = Array<Nullable<params::$marker>>;
+                type Repr = Array<Nullable<params::$($marker)::+>>;
             }
         )+
     };
 }
 
-#[cfg(feature = "uuid")]
 pub(crate) use rust_column_types;
 
-rust_column_types! {
+self::rust_column_types! {
     bool => Bool,
     i16 => Int2,
     i32 => Int4,
@@ -79,7 +78,7 @@ rust_column_types! {
 }
 
 #[cfg(feature = "jiff")]
-rust_column_types! {
+self::rust_column_types! {
     jiff::civil::Date => Date,
     jiff::civil::Time => Time,
     jiff::civil::DateTime => Timestamp,

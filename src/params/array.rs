@@ -574,10 +574,9 @@ macro_rules! array_types {
     };
 }
 
-#[cfg(any(feature = "jiff", feature = "serde-json", feature = "uuid"))]
 pub(super) use array_types;
 
-array_types! {
+self::array_types! {
     Text {
         array_type: TEXT_ARRAY,
         array_oid: 1009,
