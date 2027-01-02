@@ -16,6 +16,10 @@ pub trait ColumnType: 'static {
     fn validate(column: &wire::ColumnMeta, index: usize) -> Result<(), wire::DecodeError> {
         column.check_type::<Output<Self>>(index).map(|_| ())
     }
+
+    fn decode_column(row: &wire::Row<'_>, index: usize) -> Result<Output<Self>, wire::DecodeError> {
+        Self::Repr::decode(index, row.raw_value(index))
+    }
 }
 
 type Output<T> = <<T as ColumnType>::Repr as TypeRepr>::Output;
@@ -33,6 +37,12 @@ impl<T: ColumnType> ColumnType for Option<T> {
 
     fn validate(column: &wire::ColumnMeta, index: usize) -> Result<(), wire::DecodeError> {
         T::validate(column, index)
+    }
+
+    fn decode_column(row: &wire::Row<'_>, index: usize) -> Result<Output<Self>, wire::DecodeError> {
+        row.raw_value(index)
+            .map(|_| T::decode_column(row, index))
+            .transpose()
     }
 }
 
@@ -142,7 +152,7 @@ macro_rules! row_tuples {
 
             #[inline]
             fn decode(row: wire::Row<'_>) -> Result<($(Output<$column>,)+), wire::DecodeError> {
-                Ok(($($column::Repr::decode($index, row.raw_value($index))?,)+))
+                Ok(($($column::decode_column(&row, $index)?,)+))
             }
         }
     };

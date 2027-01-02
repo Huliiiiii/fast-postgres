@@ -574,7 +574,7 @@ macro_rules! array_types {
     };
 }
 
-#[cfg(any(feature = "jiff", feature = "uuid"))]
+#[cfg(any(feature = "jiff", feature = "serde-json", feature = "uuid"))]
 pub(super) use array_types;
 
 array_types! {

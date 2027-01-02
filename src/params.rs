@@ -8,15 +8,26 @@
 //! | PostgreSQL type | Default binding | Marker | Decodes as   |
 //! | --------------- | --------------- | ------ | ------------ |
 //! | `uuid`          | `uuid::Uuid`    | `Uuid` | `uuid::Uuid` |
+//!
+//! # JSON (`serde-json` feature)
+//!
+//! | PostgreSQL type | Default binding      | Marker  | Decodes as          |
+//! | --------------- | -------------------- | ------- | ------------------- |
+//! | `json`          | —                    | `Json`  | `serde_json::Value` |
+//! | `jsonb`         | `&serde_json::Value` | `Jsonb` | `serde_json::Value` |
 
 mod array;
 #[cfg(feature = "jiff")]
 mod jiff;
+#[cfg(feature = "serde-json")]
+mod json;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "uuid")]
 mod uuid;
 
+#[cfg(feature = "serde-json")]
+pub use json::{Json, Jsonb};
 #[cfg(feature = "uuid")]
 pub use uuid::Uuid;
 
@@ -178,11 +189,22 @@ fn decode_text(index: usize, raw: Option<&[u8]>) -> Result<String, wire::DecodeE
 }
 
 macro_rules! builtin_types {
+    (@param $marker:ident, $input:ty, false) => {};
+    (@param $marker:ident, $input:ty) => {
+        impl<'a> Param<'a> for $input {
+            type Marker = $marker;
+
+            fn into_value(self) -> Self {
+                self
+            }
+        }
+    };
     ($(
         $marker:ident {
             pg_type: $pg:ident,
             oid: $oid:literal,
             input: $input:ty,
+            $(infer: $infer:tt,)?
             output: $output:ty,
             size_hint: |$value:pat_param| $size_hint:expr,
             $(
@@ -203,13 +225,7 @@ macro_rules! builtin_types {
                 }
             }
 
-            impl<'a> Param<'a> for $input {
-                type Marker = $marker;
-
-                fn into_value(self) -> Self {
-                    self
-                }
-            }
+            builtin_types!(@param $marker, $input $(, $infer)?);
 
             impl TypeRepr for $marker {
                 const PG_TYPE: Type = Type::$pg;
@@ -259,7 +275,7 @@ macro_rules! builtin_types {
     };
 }
 
-#[cfg(feature = "uuid")]
+#[cfg(any(feature = "serde-json", feature = "uuid"))]
 use builtin_types;
 
 builtin_types! {
