@@ -14,9 +14,9 @@ pub use client::{
     Client, PrepareError, Query, QueryError, RowDecoder, Rows, Statement, Transaction,
     TransactionError, TypedQuery, TypedRows,
 };
-#[cfg(all(async_runtime, feature = "tls"))]
+#[cfg(all(any(async_runtime, feature = "blocking"), feature = "tls"))]
 pub use connect::{ChannelBinding, Tls};
-#[cfg(async_runtime)]
+#[cfg(any(async_runtime, feature = "blocking"))]
 pub use connect::{Config, Endpoint};
 pub use connect::{ConnectError, StartupConfig};
 pub use driver::Driver;

@@ -1,4 +1,4 @@
-#![cfg(async_runtime)]
+#![cfg(any(async_runtime, feature = "blocking"))]
 
 use std::time::Duration;
 

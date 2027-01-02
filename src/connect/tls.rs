@@ -1,17 +1,46 @@
 mod channel_binding;
 
+#[cfg(async_runtime)]
 use std::future::Future;
+#[cfg(feature = "blocking")]
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use bytes::BytesMut;
+#[cfg(async_runtime)]
 use futures_rustls::TlsConnector;
+#[cfg(async_runtime)]
 use futures_util::io::AsyncReadExt;
+#[cfg(async_runtime)]
 use futures_util::{FutureExt, TryFutureExt};
 use postgres_protocol::message::frontend;
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
-use super::{ChannelBinding, ConnectError, ScramBinding, Transport, write_connection_message};
+use super::{ChannelBinding, ConnectError, ScramBinding};
+#[cfg(async_runtime)]
+use super::{Transport, write_connection_message};
+
+const WRITE_SSL_REQUEST: &str = "failed to write SSLRequest";
+const FLUSH_SSL_REQUEST: &str = "failed to flush SSLRequest";
+const READ_SSL_RESPONSE: &str = "failed to read the SSLRequest response";
+const TLS_HANDSHAKE: &str = "PostgreSQL TLS handshake failed";
+
+fn ssl_request() -> BytesMut {
+    let mut request = BytesMut::new();
+    frontend::ssl_request(&mut request);
+    request
+}
+
+fn check_ssl_response(response: [u8; 1]) -> Result<(), ConnectError> {
+    match response {
+        [b'S'] => Ok(()),
+        [b'N'] => Err(ConnectError::new(
+            "PostgreSQL server declined TLS in response to SSLRequest",
+        )),
+        _ => Err(ConnectError::new("invalid response to SSLRequest")),
+    }
+}
 
 /// Settings for securing a PostgreSQL TCP connection with TLS.
 ///
@@ -91,45 +120,55 @@ impl Tls {
         })
     }
 
+    #[cfg(feature = "blocking")]
+    pub(super) fn connect_blocking(
+        &self,
+        stream: &mut (impl Read + Write),
+    ) -> Result<(ClientConnection, Option<ScramBinding>), ConnectError> {
+        stream
+            .write_all(&ssl_request())
+            .map_err(ConnectError::context(WRITE_SSL_REQUEST))?;
+        crate::driver::retry_interrupted(|| stream.flush())
+            .map_err(ConnectError::context(FLUSH_SSL_REQUEST))?;
+        let mut response = [0];
+        stream
+            .read_exact(&mut response)
+            .map_err(ConnectError::context(READ_SSL_RESPONSE))?;
+        check_ssl_response(response)?;
+
+        let mut session = ClientConnection::new(Arc::clone(&self.config), self.server_name.clone())
+            .map_err(ConnectError::context(TLS_HANDSHAKE))?;
+        crate::driver::retry_interrupted(|| session.complete_io(stream))
+            .map_err(ConnectError::context(TLS_HANDSHAKE))?;
+        let binding = self.channel_binding.for_session(&session)?;
+        Ok((session, binding))
+    }
+
+    #[cfg(async_runtime)]
     pub(super) fn connect<S: Transport + 'static>(
         &self,
         mut stream: S,
     ) -> impl Future<Output = Result<(Box<dyn Transport>, Option<ScramBinding>), ConnectError>>
     {
         async move {
-            {
-                let mut request = BytesMut::new();
-                frontend::ssl_request(&mut request);
-                write_connection_message(
-                    &mut stream,
-                    &request,
-                    "failed to write SSLRequest",
-                    "failed to flush SSLRequest",
-                )
-                .await?;
-            }
-
+            write_connection_message(
+                &mut stream,
+                &ssl_request(),
+                WRITE_SSL_REQUEST,
+                FLUSH_SSL_REQUEST,
+            )
+            .await?;
             let mut response = [0];
             stream
                 .read_exact(&mut response)
                 .await
-                .map_err(ConnectError::context(
-                    "failed to read the SSLRequest response",
-                ))?;
-            match response {
-                [b'S'] => {}
-                [b'N'] => {
-                    return Err(ConnectError::new(
-                        "PostgreSQL server declined TLS in response to SSLRequest",
-                    ));
-                }
-                _ => return Err(ConnectError::new("invalid response to SSLRequest")),
-            }
+                .map_err(ConnectError::context(READ_SSL_RESPONSE))?;
+            check_ssl_response(response)?;
 
             let connector = TlsConnector::from(Arc::clone(&self.config));
             Ok(connector
                 .connect(self.server_name.clone(), stream)
-                .map_err(ConnectError::context("PostgreSQL TLS handshake failed")))
+                .map_err(ConnectError::context(TLS_HANDSHAKE)))
         }
         .try_flatten()
         .map(|result| {

@@ -3,7 +3,7 @@ use postgres_protocol::authentication::md5_hash;
 use postgres_protocol::authentication::sasl::{self, ScramSha256};
 use postgres_protocol::message::backend::{
     AUTHENTICATION_TAG, BACKEND_KEY_DATA_TAG, ERROR_RESPONSE_TAG, NOTICE_RESPONSE_TAG,
-    READY_FOR_QUERY_TAG,
+    PARAMETER_STATUS_TAG, READY_FOR_QUERY_TAG,
 };
 use postgres_protocol::message::frontend;
 
@@ -94,7 +94,7 @@ impl<'a> AuthMessage<'a> {
     }
 }
 
-pub(super) enum StartupServerMessage<'a> {
+enum StartupServerMessage<'a> {
     Authentication(AuthMessage<'a>),
     Error(DatabaseError),
     /// PostgreSQL sent a diagnostic, such as a warning. The driver continues waiting in the same startup phase.
@@ -107,7 +107,7 @@ pub(super) enum StartupServerMessage<'a> {
 }
 
 impl<'a> StartupServerMessage<'a> {
-    pub(super) fn parse(tag: u8, body: &'a [u8]) -> Result<Self, ConnectError> {
+    fn parse(tag: u8, body: &'a [u8]) -> Result<Self, ConnectError> {
         let message = match tag {
             AUTHENTICATION_TAG => {
                 let message = AuthMessage::parse(body).map_err(ConnectError::context(
@@ -147,8 +147,88 @@ pub(super) enum StartupAction<'a> {
         bytes: BytesMut,
         startup: Startup<'a>,
     },
-    Read(Startup<'a>),
+    ReadHeader {
+        startup: Startup<'a>,
+        header: [u8; wire::HEADER_LEN],
+    },
+    ReadBody {
+        startup: Startup<'a>,
+        tag: u8,
+        len: usize,
+        body: Vec<u8>,
+        filled: usize,
+    },
     Ready,
+}
+
+pub(super) enum StartupIo<'a> {
+    WriteAndFlush(&'a [u8]),
+    ReadExact(&'a mut [u8], &'static str),
+}
+
+impl<'a> StartupAction<'a> {
+    const fn read_header(startup: Startup<'a>) -> Self {
+        Self::ReadHeader {
+            startup,
+            header: [0; wire::HEADER_LEN],
+        }
+    }
+
+    pub(super) fn io(&mut self) -> Option<StartupIo<'_>> {
+        match self {
+            Self::Write { bytes, .. } => Some(StartupIo::WriteAndFlush(bytes)),
+            Self::ReadHeader { header, .. } => Some(StartupIo::ReadExact(
+                header,
+                "failed to read the startup response header",
+            )),
+            Self::ReadBody { body, filled, .. } => Some(StartupIo::ReadExact(
+                &mut body[*filled..],
+                "failed to read the startup response body",
+            )),
+            Self::Ready => None,
+        }
+    }
+
+    pub(super) fn advance(self) -> Result<Self, ConnectError> {
+        let (startup, tag, len, mut body) = match self {
+            Self::Write { startup, .. } => return Ok(Self::read_header(startup)),
+            Self::ReadHeader { startup, header } => {
+                let (tag, frame_len) = wire::parse_frame_header(&header)?
+                    .expect("read_exact should have filled the startup response header");
+                (startup, tag, frame_len - wire::HEADER_LEN, Vec::new())
+            }
+            Self::ReadBody {
+                startup,
+                tag,
+                len,
+                body,
+                ..
+            } => (startup, tag, len, body),
+            Self::Ready => return Ok(Self::Ready),
+        };
+
+        let filled = body.len();
+        if filled < len {
+            const INITIAL_CHUNK_BYTES: usize = 1024;
+            let chunk_len = filled.max(INITIAL_CHUNK_BYTES).min(len - filled);
+            // Cap geometric growth at the declared length, including on 32-bit targets.
+            body.reserve_exact(chunk_len);
+            body.resize(filled + chunk_len, 0);
+            return Ok(Self::ReadBody {
+                startup,
+                tag,
+                len,
+                body,
+                filled,
+            });
+        }
+
+        if tag == PARAMETER_STATUS_TAG {
+            wire::validate_parameter_status(&body)?;
+            return Ok(Self::read_header(startup));
+        }
+        startup.receive(StartupServerMessage::parse(tag, &body)?)
+    }
 }
 
 impl<'a> Startup<'a> {
@@ -220,7 +300,7 @@ impl<'a> Startup<'a> {
 
         match message {
             AuthMessage::Ok => {
-                return Ok(StartupAction::Read(Self::AwaitingReadyForQuery));
+                return Ok(StartupAction::read_header(Self::AwaitingReadyForQuery));
             }
             AuthMessage::CleartextPassword => {
                 frontend::password_message(password()?, &mut bytes)
@@ -273,16 +353,13 @@ impl<'a> Startup<'a> {
         scram.finish(verifier).map_err(ConnectError::context(
             "failed to process the server's final SCRAM message",
         ))?;
-        Ok(StartupAction::Read(Self::AwaitingAuthenticationOk))
+        Ok(StartupAction::read_header(Self::AwaitingAuthenticationOk))
     }
 
-    pub(super) fn receive(
-        self,
-        message: StartupServerMessage<'_>,
-    ) -> Result<StartupAction<'a>, ConnectError> {
+    fn receive(self, message: StartupServerMessage<'_>) -> Result<StartupAction<'a>, ConnectError> {
         match message {
             StartupServerMessage::Error(error) => return Err(error.into()),
-            StartupServerMessage::Notice => return Ok(StartupAction::Read(self)),
+            StartupServerMessage::Notice => return Ok(StartupAction::read_header(self)),
             _ => {}
         }
 
@@ -311,13 +388,13 @@ impl<'a> Startup<'a> {
             },
             Self::AwaitingAuthenticationOk => match message {
                 StartupServerMessage::Authentication(AuthMessage::Ok) => {
-                    Ok(StartupAction::Read(Self::AwaitingReadyForQuery))
+                    Ok(StartupAction::read_header(Self::AwaitingReadyForQuery))
                 }
                 _ => Err(ConnectError::new("expected AuthenticationOk")),
             },
             Self::AwaitingReadyForQuery => match message {
                 StartupServerMessage::BackendKeyData => {
-                    Ok(StartupAction::Read(Self::AwaitingReadyForQuery))
+                    Ok(StartupAction::read_header(Self::AwaitingReadyForQuery))
                 }
                 StartupServerMessage::ReadyForQuery(wire::TransactionStatus::Idle) => {
                     Ok(StartupAction::Ready)

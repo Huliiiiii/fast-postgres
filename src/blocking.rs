@@ -1,13 +1,18 @@
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::time::Instant;
 
 use futures_util::StreamExt;
 
-use crate::DecodeRow;
 use crate::client::{PrepareError, QueryError, RowDecoder, Statement, TypedDecoder};
+#[cfg(feature = "blocking")]
+pub use crate::connect::Stream;
 use crate::driver;
 use crate::error::{ExecuteError, RequestError, SubmitError};
 use crate::params::{ParameterTypes, Params};
 use crate::wire;
+use crate::{DecodeRow, TransactionError};
+
+pub(crate) type SetDeadline<S> = fn(&mut S, Option<Instant>) -> io::Result<()>;
 
 /// A PostgreSQL client that runs one command at a time on a blocking transport.
 pub struct Client<S> {
@@ -16,8 +21,9 @@ pub struct Client<S> {
 }
 
 impl<S: Read + Write> Client<S> {
-    pub(crate) fn attach(transport: S) -> Self {
-        let (handle, lease_generation, driver) = driver::BlockingDriver::attach(transport);
+    pub(crate) fn attach(transport: S, set_deadline: Option<SetDeadline<S>>) -> Self {
+        let (handle, lease_generation, driver) =
+            driver::BlockingDriver::attach(transport, set_deadline);
         let client = crate::Client::new(handle, lease_generation);
         Self { client, driver }
     }
@@ -26,6 +32,17 @@ impl<S: Read + Write> Client<S> {
     #[inline]
     pub fn is_closed(&self) -> bool {
         self.client.is_closed()
+    }
+
+    /// Begins a transaction on this connection.
+    ///
+    /// If a transaction started with SQL is still open, this returns [`RequestError::NotDispatched`].
+    pub fn transaction(&mut self) -> Result<Transaction<'_, S>, RequestError> {
+        let inner = self.driver.run(self.client.transaction())?;
+        Ok(Transaction {
+            inner: Some(inner),
+            driver: &mut self.driver,
+        })
     }
 
     /// Prepares a statement for reuse on this connection.
@@ -92,6 +109,130 @@ impl<S: Read + Write> Client<S> {
             driver: &mut self.driver,
             query: self.client.query_prepared(statement, values),
         }
+    }
+}
+
+/// A blocking PostgreSQL transaction or nested savepoint.
+///
+/// On drop, the client attempts a rollback, which can block the calling thread.
+pub struct Transaction<'a, S: Read + Write> {
+    inner: Option<crate::Transaction<'a>>,
+    driver: &'a mut driver::BlockingDriver<S>,
+}
+
+impl<'a, S: Read + Write> Transaction<'a, S> {
+    const fn parts(&mut self) -> (&mut crate::Transaction<'a>, &mut driver::BlockingDriver<S>) {
+        let inner = self
+            .inner
+            .as_mut()
+            .expect("only consuming methods take the transaction");
+        (inner, self.driver)
+    }
+
+    const fn take_inner(&mut self) -> crate::Transaction<'a> {
+        self.inner
+            .take()
+            .expect("only consuming methods take the transaction")
+    }
+
+    /// Commits this transaction or releases this savepoint.
+    pub fn commit(mut self) -> Result<(), TransactionError> {
+        let inner = self.take_inner();
+        self.driver.run(inner.commit())
+    }
+
+    /// Rolls back this transaction or savepoint and waits for PostgreSQL's response.
+    pub fn rollback(mut self) -> Result<(), RequestError> {
+        let inner = self.take_inner();
+        self.driver.run(inner.rollback())
+    }
+
+    /// Opens a savepoint in this transaction.
+    pub fn transaction(&mut self) -> Result<Transaction<'_, S>, RequestError> {
+        let (parent, driver) = self.parts();
+        let inner = driver.run(parent.transaction())?;
+        Ok(Transaction {
+            inner: Some(inner),
+            driver,
+        })
+    }
+
+    /// Prepares a statement for reuse on this connection.
+    pub fn prepare<P: ParameterTypes>(&mut self, sql: &str) -> Result<Statement<P>, PrepareError> {
+        let (inner, driver) = self.parts();
+        driver.run(inner.prepare::<P>(sql))
+    }
+
+    /// Executes SQL and returns the row count if PostgreSQL reports one.
+    pub fn execute<'params, P: Params<'params>>(
+        &mut self,
+        sql: &str,
+        values: P,
+    ) -> Result<Option<u64>, ExecuteError> {
+        self.execute_typed::<P::Types>(sql, values.into_values())
+    }
+
+    /// Executes SQL and returns the row count if PostgreSQL reports one.
+    pub fn execute_typed<P: ParameterTypes>(
+        &mut self,
+        sql: &str,
+        values: P::Values<'_>,
+    ) -> Result<Option<u64>, ExecuteError> {
+        let (inner, driver) = self.parts();
+        driver.run(inner.execute_typed::<P>(sql, values))
+    }
+
+    /// Executes a prepared statement and returns the row count if PostgreSQL reports one.
+    pub fn execute_prepared<P: ParameterTypes>(
+        &mut self,
+        statement: &Statement<P>,
+        values: P::Values<'_>,
+    ) -> Result<Option<u64>, ExecuteError> {
+        let (inner, driver) = self.parts();
+        driver.run(inner.execute_prepared(statement, values))
+    }
+
+    /// Builds a query.
+    pub fn query<'sql, 'params, P: Params<'params>>(
+        &mut self,
+        sql: &'sql str,
+        values: P,
+    ) -> Query<'_, 'sql, 'params, S, P::Types> {
+        self.query_typed::<P::Types>(sql, values.into_values())
+    }
+
+    /// Builds a query.
+    pub fn query_typed<'sql, 'params, P: ParameterTypes>(
+        &mut self,
+        sql: &'sql str,
+        values: P::Values<'params>,
+    ) -> Query<'_, 'sql, 'params, S, P> {
+        let (inner, driver) = self.parts();
+        Query {
+            query: inner.query_typed::<P>(sql, values),
+            driver,
+        }
+    }
+
+    /// Builds a query from a prepared statement.
+    pub fn query_prepared<'stmt, 'params, P: ParameterTypes>(
+        &mut self,
+        statement: &'stmt Statement<P>,
+        values: P::Values<'params>,
+    ) -> Query<'_, 'stmt, 'params, S, P> {
+        let (inner, driver) = self.parts();
+        Query {
+            driver,
+            query: inner.query_prepared(statement, values),
+        }
+    }
+}
+
+impl<S: Read + Write> Drop for Transaction<'_, S> {
+    fn drop(&mut self) {
+        drop(self.inner.take());
+        // If committing a savepoint fails, the driver may still need to roll it back.
+        self.driver.finish_cleanup();
     }
 }
 

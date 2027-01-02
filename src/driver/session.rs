@@ -95,6 +95,10 @@ impl Session {
         matches!(self.request_slot, RequestSlot::Empty)
     }
 
+    pub(super) const fn is_cleaning_up(&self) -> bool {
+        self.cleanup_deadline.is_some()
+    }
+
     pub(super) fn is_awaiting_response(&self) -> bool {
         self.flights.has_fully_written_request()
     }

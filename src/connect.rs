@@ -1,13 +1,15 @@
-#[cfg(async_runtime)]
+#[cfg(feature = "blocking")]
+mod blocking;
+#[cfg(any(async_runtime, feature = "blocking"))]
 mod runtime;
 #[cfg(feature = "smol")]
 mod smol;
 mod startup;
-#[cfg(all(async_runtime, feature = "tls"))]
+#[cfg(all(any(async_runtime, feature = "blocking"), feature = "tls"))]
 mod tls;
 #[cfg(feature = "tokio")]
 mod tokio;
-#[cfg(async_runtime)]
+#[cfg(any(async_runtime, feature = "blocking"))]
 mod url;
 
 use std::borrow::Cow;
@@ -20,20 +22,20 @@ use std::time::Instant;
 
 use futures_util::TryFutureExt;
 use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use postgres_protocol::message::backend::PARAMETER_STATUS_TAG;
 
-use crate::blocking;
 use crate::client::Client;
 use crate::driver;
 use crate::error::{DatabaseError, ProtocolError};
 use crate::wire;
 
-#[cfg(all(async_runtime, feature = "tls"))]
+#[cfg(feature = "blocking")]
+pub use self::blocking::Stream;
+#[cfg(all(any(async_runtime, feature = "blocking"), feature = "tls"))]
 pub use self::runtime::ChannelBinding;
-#[cfg(async_runtime)]
+#[cfg(any(async_runtime, feature = "blocking"))]
 pub use self::runtime::{Config, Endpoint};
-use self::startup::{ScramBinding, Startup, StartupAction, StartupServerMessage};
-#[cfg(all(async_runtime, feature = "tls"))]
+use self::startup::{ScramBinding, Startup, StartupAction, StartupIo};
+#[cfg(all(any(async_runtime, feature = "blocking"), feature = "tls"))]
 pub use self::tls::Tls;
 
 /// A failure during connection setup.
@@ -165,96 +167,29 @@ fn write_connection_message(
     }
 }
 
-fn parse_startup_header(header: &[u8; wire::HEADER_LEN]) -> Result<(u8, usize), ConnectError> {
-    let (tag, frame_len) = wire::parse_frame_header(header)?
-        .expect("read_exact should have filled the startup response header");
-    Ok((tag, frame_len - wire::HEADER_LEN))
-}
-
-/// Extends a startup body whose existing bytes have been read in full and returns the next slice to fill.
-fn next_startup_body_chunk(body: &mut Vec<u8>, body_len: usize) -> Option<&mut [u8]> {
-    const INITIAL_CHUNK_BYTES: usize = 1024;
-
-    let filled = body.len();
-    if filled == body_len {
-        return None;
-    }
-
-    let chunk_len = filled.max(INITIAL_CHUNK_BYTES).min(body_len - filled);
-    // Cap geometric growth at the declared length, including on 32-bit targets.
-    body.reserve_exact(chunk_len);
-    body.resize(filled + chunk_len, 0);
-    Some(&mut body[filled..])
-}
-
-const READ_STARTUP_HEADER: &str = "failed to read the startup response header";
-const READ_STARTUP_BODY: &str = "failed to read the startup response body";
 const WRITE_STARTUP: &str = "failed to write a PostgreSQL startup message";
 const FLUSH_STARTUP: &str = "failed to flush a PostgreSQL startup message";
 
-fn read_startup_frame(
-    stream: &mut impl Transport,
-) -> impl Future<Output = Result<(u8, Vec<u8>), ConnectError>> {
-    let mut header = [0; wire::HEADER_LEN];
-    async move {
-        stream
-            .read_exact(&mut header)
-            .await
-            .map_err(ConnectError::context(READ_STARTUP_HEADER))?;
-        let (tag, body_len) = parse_startup_header(&header)?;
-        let mut body = Vec::new();
-        while let Some(chunk) = next_startup_body_chunk(&mut body, body_len) {
-            stream
-                .read_exact(chunk)
-                .await
-                .map_err(ConnectError::context(READ_STARTUP_BODY))?;
-        }
-        Ok((tag, body))
-    }
-}
-
-fn receive_startup_frame<'a>(
-    startup: Startup<'a>,
-    tag: u8,
-    body: &[u8],
-) -> Result<StartupAction<'a>, ConnectError> {
-    if tag == PARAMETER_STATUS_TAG {
-        wire::validate_parameter_status(body)?;
-        return Ok(StartupAction::Read(startup));
-    }
-    startup.receive(StartupServerMessage::parse(tag, body)?)
-}
-
-fn start_blocking_on<S: Read + Write>(
-    mut stream: S,
+fn start_blocking_on(
+    stream: &mut (impl Read + Write),
     mut action: StartupAction<'_>,
-) -> Result<blocking::Client<S>, ConnectError> {
-    loop {
-        let startup = match action {
-            StartupAction::Write { bytes, startup } => {
+) -> Result<(), ConnectError> {
+    while let Some(io) = action.io() {
+        match io {
+            StartupIo::WriteAndFlush(bytes) => {
                 stream
-                    .write_all(&bytes)
+                    .write_all(bytes)
                     .map_err(ConnectError::context(WRITE_STARTUP))?;
                 driver::retry_interrupted(|| stream.flush())
                     .map_err(ConnectError::context(FLUSH_STARTUP))?;
-                startup
             }
-            StartupAction::Read(startup) => startup,
-            StartupAction::Ready => return Ok(blocking::Client::attach(stream)),
-        };
-        let mut header = [0; wire::HEADER_LEN];
-        stream
-            .read_exact(&mut header)
-            .map_err(ConnectError::context(READ_STARTUP_HEADER))?;
-        let (tag, body_len) = parse_startup_header(&header)?;
-        let mut body = Vec::new();
-        while let Some(chunk) = next_startup_body_chunk(&mut body, body_len) {
-            stream
-                .read_exact(chunk)
-                .map_err(ConnectError::context(READ_STARTUP_BODY))?;
+            StartupIo::ReadExact(buf, context) => stream
+                .read_exact(buf)
+                .map_err(ConnectError::context(context))?,
         }
-        action = receive_startup_frame(startup, tag, &body)?;
+        action = action.advance()?;
     }
+    Ok(())
 }
 
 /// Credentials and settings for starting a PostgreSQL session.
@@ -285,20 +220,19 @@ impl StartupConfig {
     {
         async move {
             let mut action = Startup::start(self, binding)?;
-            loop {
-                let (startup, bytes) = match action {
-                    StartupAction::Write { bytes, startup } => (startup, Some(bytes)),
-                    StartupAction::Read(startup) => (startup, None),
-                    StartupAction::Ready => break,
-                };
-                if let Some(bytes) = bytes {
-                    write_connection_message(&mut stream, &bytes, WRITE_STARTUP, FLUSH_STARTUP)
-                        .await?;
+            while let Some(io) = action.io() {
+                match io {
+                    StartupIo::WriteAndFlush(bytes) => {
+                        write_connection_message(&mut stream, bytes, WRITE_STARTUP, FLUSH_STARTUP)
+                            .await?;
+                    }
+                    StartupIo::ReadExact(buf, context) => stream
+                        .read_exact(buf)
+                        .await
+                        .map_err(ConnectError::context(context))?,
                 }
-                let (tag, body) = read_startup_frame(&mut stream).await?;
-                action = receive_startup_frame(startup, tag, &body)?;
+                action = action.advance()?;
             }
-
             Ok(stream)
         }
         .map_ok(move |stream| {
@@ -308,11 +242,14 @@ impl StartupConfig {
     }
 
     /// Starts a PostgreSQL session over a connected blocking transport.
+    ///
+    /// Without I/O timeouts on `transport`, dropping a transaction can block indefinitely.
     pub fn connect_blocking_on<S: Read + Write>(
         &self,
-        transport: S,
-    ) -> Result<blocking::Client<S>, ConnectError> {
-        start_blocking_on(transport, Startup::start(self, None)?)
+        mut transport: S,
+    ) -> Result<crate::blocking::Client<S>, ConnectError> {
+        start_blocking_on(&mut transport, Startup::start(self, None)?)?;
+        Ok(crate::blocking::Client::attach(transport, None))
     }
 
     /// Starts a PostgreSQL session over a connected asynchronous transport.

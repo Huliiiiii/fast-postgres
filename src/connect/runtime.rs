@@ -1,24 +1,31 @@
-#[cfg(test)]
+#[cfg(all(test, async_runtime))]
 mod tests;
 
 #[cfg(not(feature = "tls"))]
 pub(super) use std::convert::Infallible as Tls;
 use std::fmt::{self, Write as _};
+#[cfg(async_runtime)]
 use std::future::Future;
 use std::io;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(async_runtime)]
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
+#[cfg(async_runtime)]
 use futures_util::future::{Either, select};
 
+#[cfg(async_runtime)]
 use crate::client::Client;
+#[cfg(async_runtime)]
 use crate::driver;
 
+#[cfg(async_runtime)]
+use super::Transport;
 #[cfg(feature = "tls")]
 pub(super) use super::tls::Tls;
-use super::{ConnectError, StartupConfig, Transport};
+use super::{ConnectError, StartupConfig};
 
 pub(super) const HOST_RESOLUTION_FAILED: &str = "failed to resolve the PostgreSQL host";
 
@@ -30,7 +37,11 @@ pub(super) enum AttemptError {
 }
 
 impl AttemptError {
-    fn at_address(self, address: impl fmt::Debug, diagnostics: &mut String) -> ConnectError {
+    pub(super) fn at_address(
+        self,
+        address: impl fmt::Debug,
+        diagnostics: &mut String,
+    ) -> ConnectError {
         let (error, stage) = match self {
             Self::Connect(source) => (
                 ConnectError::with_source(format!("could not connect to {address:?}"), source),
@@ -81,6 +92,56 @@ impl AttemptError {
     }
 }
 
+pub(super) fn connect_deadline(timeout: Option<Duration>) -> Option<Instant> {
+    timeout
+        .filter(|duration| !duration.is_zero())
+        .and_then(|duration| Instant::now().checked_add(duration))
+}
+
+pub(super) struct ConnectionAttempts<I: Iterator> {
+    current: I::Item,
+    remaining: I,
+    timeout: Option<Duration>,
+    diagnostics: String,
+}
+
+impl<I: Iterator<Item: Copy + fmt::Debug>> ConnectionAttempts<I> {
+    pub(super) fn new(mut addresses: I, timeout: Option<Duration>) -> Result<Self, ConnectError> {
+        let current = addresses
+            .next()
+            .ok_or_else(|| ConnectError::new("no addresses found for the PostgreSQL host"))?;
+        Ok(Self {
+            current,
+            remaining: addresses,
+            timeout,
+            diagnostics: String::new(),
+        })
+    }
+
+    pub(super) fn begin(&self) -> (I::Item, Option<Instant>) {
+        (self.current, connect_deadline(self.timeout))
+    }
+
+    pub(super) fn retry(&mut self, error: AttemptError) -> Result<(), ConnectError> {
+        let next = match error {
+            AttemptError::Stop(_) => None,
+            _ => self.remaining.next(),
+        };
+        if next.is_some() && self.diagnostics.is_empty() {
+            self.diagnostics.push_str("could not connect to PostgreSQL");
+        }
+        let mut error = error.at_address(self.current, &mut self.diagnostics);
+        let Some(next) = next else {
+            if !self.diagnostics.is_empty() {
+                error.diagnostics = Some(std::mem::take(&mut self.diagnostics).into_boxed_str());
+            }
+            return Err(error);
+        };
+        self.current = next;
+        Ok(())
+    }
+}
+
 /// Configuration for opening a PostgreSQL connection.
 #[derive(Clone)]
 pub struct Config {
@@ -94,6 +155,7 @@ pub struct Config {
 }
 
 impl Config {
+    #[cfg(async_runtime)]
     pub(super) fn connect_addresses<Address, Stream, ConnectFuture, TimerFuture>(
         &self,
         addresses: impl IntoIterator<Item = Address>,
@@ -107,18 +169,11 @@ impl Config {
         ConnectFuture: Future<Output = Result<Stream, AttemptError>>,
         TimerFuture: Future<Output = ()> + Send + 'static,
     {
-        let timeout = self.connect_timeout.filter(|duration| !duration.is_zero());
+        let addresses = addresses.into_iter();
         async move {
-            let mut addresses = addresses.into_iter();
-            let Some(mut address) = addresses.next() else {
-                return Err(ConnectError::new(
-                    "no addresses found for the PostgreSQL host",
-                ));
-            };
-
-            let mut diagnostics = String::new();
+            let mut attempts = ConnectionAttempts::new(addresses, self.connect_timeout)?;
             loop {
-                let deadline = timeout.and_then(|duration| Instant::now().checked_add(duration));
+                let (address, deadline) = attempts.begin();
                 let attempt = async {
                     let stream = connect(address).await?;
                     let (stream, binding): (Box<dyn Transport>, _) = match tls {
@@ -141,22 +196,10 @@ impl Config {
                     attempt.await
                 };
 
-                let (error, next) = match result {
+                match result {
                     Ok(connection) => return Ok(connection),
-                    Err(error @ AttemptError::Stop(_)) => (error, None),
-                    Err(error) => (error, addresses.next()),
-                };
-                if next.is_some() && diagnostics.is_empty() {
-                    diagnostics.push_str("could not connect to PostgreSQL");
+                    Err(error) => attempts.retry(error)?,
                 }
-                let mut error = error.at_address(address, &mut diagnostics);
-                let Some(next) = next else {
-                    if !diagnostics.is_empty() {
-                        error.diagnostics = Some(diagnostics.into_boxed_str());
-                    }
-                    return Err(error);
-                };
-                address = next;
             }
         }
     }
