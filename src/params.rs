@@ -200,7 +200,7 @@ fn decode_text(index: usize, raw: Option<&[u8]>) -> Result<String, wire::DecodeE
         .map(|text| text.0.to_owned())
 }
 
-macro_rules! builtin_types {
+macro_rules! define_type_markers {
     (@param $marker:ident, $input:ty, false) => {};
     (@param $marker:ident, $input:ty) => {
         impl<'a> Param<'a> for $input {
@@ -237,7 +237,7 @@ macro_rules! builtin_types {
                 }
             }
 
-            builtin_types!(@param $marker, $input $(, $infer)?);
+            define_type_markers!(@param $marker, $input $(, $infer)?);
 
             impl TypeRepr for $marker {
                 const PG_TYPE: Type = Type::$pg;
@@ -287,9 +287,9 @@ macro_rules! builtin_types {
     };
 }
 
-use builtin_types;
+use define_type_markers;
 
-self::builtin_types! {
+self::define_type_markers! {
     Bool {
         pg_type: BOOL,
         oid: 16,
@@ -351,7 +351,7 @@ self::builtin_types! {
 }
 
 #[cfg(feature = "jiff")]
-self::builtin_types! {
+self::define_type_markers! {
     Date {
         pg_type: DATE,
         oid: 1082,

@@ -4,13 +4,13 @@ use std::num::NonZeroU32;
 use bytes::BytesMut;
 use postgres_types::{IsNull, ToSql, Type};
 
-use super::array::{ArrayType, array_types};
-use super::{Array, Bound, Nullable, Param, ParameterType, TypeRepr, builtin_types};
+use super::array::{ArrayType, impl_array_type};
+use super::{Array, Bound, Nullable, Param, ParameterType, TypeRepr, define_type_markers};
 use crate::row_types::ColumnType;
 use crate::wire;
 use serde_json::Value;
 
-builtin_types! {
+define_type_markers! {
     Json {
         pg_type: JSON,
         oid: 114,
@@ -28,7 +28,7 @@ builtin_types! {
     }
 }
 
-array_types! {
+impl_array_type! {
     Json {
         array_type: JSON_ARRAY,
         array_oid: 199,
@@ -39,7 +39,7 @@ array_types! {
     }
 }
 
-macro_rules! json_column {
+macro_rules! impl_json_column_type {
     ($rust:ty, $json:ty, $jsonb:ty) => {
         impl ColumnType for $rust {
             type Repr = $jsonb;
@@ -56,9 +56,9 @@ macro_rules! json_column {
     };
 }
 
-json_column!(Value, Json, Jsonb);
-json_column!(Vec<Value>, Array<Json>, Array<Jsonb>);
-json_column!(
+impl_json_column_type!(Value, Json, Jsonb);
+impl_json_column_type!(Vec<Value>, Array<Json>, Array<Jsonb>);
+impl_json_column_type!(
     Vec<Option<Value>>,
     Array<Nullable<Json>>,
     Array<Nullable<Jsonb>>

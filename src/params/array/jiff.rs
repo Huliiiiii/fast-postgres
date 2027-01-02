@@ -47,7 +47,7 @@ fn decode_nullable_temporal_array<T: ArrayType>(
     decode_array_elements::<T>(index, raw, body)
 }
 
-super::array_types! {
+super::impl_array_type! {
     Date {
         array_type: DATE_ARRAY,
         array_oid: 1182,

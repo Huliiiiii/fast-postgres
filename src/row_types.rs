@@ -46,43 +46,43 @@ impl<T: ColumnType> ColumnType for Option<T> {
     }
 }
 
-macro_rules! rust_column_types {
-    ($($rust:ty => $($marker:ident)::+),+ $(,)?) => {
+macro_rules! impl_column_type {
+    ($($rust:ty => $marker:ty),+ $(,)?) => {
         $(
             impl ColumnType for $rust {
-                type Repr = params::$($marker)::+;
+                type Repr = $marker;
             }
 
             impl ColumnType for Vec<$rust> {
-                type Repr = Array<params::$($marker)::+>;
+                type Repr = Array<$marker>;
             }
 
             impl ColumnType for Vec<Option<$rust>> {
-                type Repr = Array<Nullable<params::$($marker)::+>>;
+                type Repr = Array<Nullable<$marker>>;
             }
         )+
     };
 }
 
-pub(crate) use rust_column_types;
+pub(crate) use impl_column_type;
 
-self::rust_column_types! {
-    bool => Bool,
-    i16 => Int2,
-    i32 => Int4,
-    i64 => Int8,
-    f32 => Float4,
-    f64 => Float8,
-    String => Text,
-    Vec<u8> => Bytea,
+self::impl_column_type! {
+    bool => params::Bool,
+    i16 => params::Int2,
+    i32 => params::Int4,
+    i64 => params::Int8,
+    f32 => params::Float4,
+    f64 => params::Float8,
+    String => params::Text,
+    Vec<u8> => params::Bytea,
 }
 
 #[cfg(feature = "jiff")]
-self::rust_column_types! {
-    jiff::civil::Date => Date,
-    jiff::civil::Time => Time,
-    jiff::civil::DateTime => Timestamp,
-    jiff::Timestamp => Timestamptz,
+self::impl_column_type! {
+    jiff::civil::Date => params::Date,
+    jiff::civil::Time => params::Time,
+    jiff::civil::DateTime => params::Timestamp,
+    jiff::Timestamp => params::Timestamptz,
 }
 
 /// Builds a value from a row's decoded columns.

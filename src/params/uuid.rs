@@ -4,12 +4,12 @@ use std::num::NonZeroU32;
 use bytes::BytesMut;
 use postgres_types::{IsNull, ToSql, Type};
 
-use super::array::{ArrayType, array_types};
-use super::{Array, Bound, Nullable, Param, ParameterType, TypeRepr, builtin_types};
+use super::array::{ArrayType, impl_array_type};
+use super::{Array, Bound, Nullable, Param, ParameterType, TypeRepr, define_type_markers};
 use crate::params;
-use crate::row_types::{ColumnType, rust_column_types};
+use crate::row_types::{ColumnType, impl_column_type};
 
-builtin_types! {
+define_type_markers! {
     Uuid {
         pg_type: UUID,
         oid: 2950,
@@ -19,13 +19,13 @@ builtin_types! {
     }
 }
 
-array_types! {
+impl_array_type! {
     Uuid {
         array_type: UUID_ARRAY,
         array_oid: 2951,
     }
 }
 
-rust_column_types! {
-    ::uuid::Uuid => Uuid,
+impl_column_type! {
+    ::uuid::Uuid => params::Uuid,
 }

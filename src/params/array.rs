@@ -327,7 +327,7 @@ fn encode_64bit_records<T: Copy>(
     }
 }
 
-macro_rules! primitive_array_types {
+macro_rules! impl_primitive_array_type {
     ($(
         $marker:ident {
             array_type: $array_pg:ident,
@@ -430,7 +430,7 @@ macro_rules! primitive_array_types {
     };
 }
 
-primitive_array_types! {
+impl_primitive_array_type! {
     Bool {
         array_type: BOOL_ARRAY,
         array_oid: 1000,
@@ -524,7 +524,7 @@ fn encode_bytes_array<'a, T: AsRef<[u8]> + 'a>(
     Ok(IsNull::No)
 }
 
-macro_rules! array_types {
+macro_rules! impl_array_type {
     ($(
         $marker:ident {
             array_type: $array_pg:ident,
@@ -574,9 +574,9 @@ macro_rules! array_types {
     };
 }
 
-pub(super) use array_types;
+pub(super) use impl_array_type;
 
-self::array_types! {
+self::impl_array_type! {
     Text {
         array_type: TEXT_ARRAY,
         array_oid: 1009,

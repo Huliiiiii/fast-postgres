@@ -4,10 +4,10 @@ use std::num::NonZeroU32;
 use bytes::BytesMut;
 use postgres_types::{FromSql, IsNull, ToSql, Type};
 
-use super::array::{ArrayType, array_types};
-use super::{Array, Bound, Nullable, Param, ParameterType, TypeRepr, builtin_types};
+use super::array::{ArrayType, impl_array_type};
+use super::{Array, Bound, Nullable, Param, ParameterType, TypeRepr, define_type_markers};
 use crate::params;
-use crate::row_types::{ColumnType, rust_column_types};
+use crate::row_types::{ColumnType, impl_column_type};
 use crate::wire;
 
 // TODO: Remove `CheckedTime` and `decode_time` after upgrading to a `postgres-types` version that rejects `24:00:00` when decoding `time::Time`.
@@ -33,7 +33,7 @@ fn decode_time(index: usize, raw: Option<&[u8]>) -> Result<::time::Time, wire::D
     wire::decode_value::<CheckedTime>(index, Time::PG_TYPE_REF, raw).map(|time| time.0)
 }
 
-builtin_types! {
+define_type_markers! {
     Date {
         pg_type: DATE,
         oid: 1082,
@@ -72,7 +72,7 @@ builtin_types! {
     }
 }
 
-array_types! {
+impl_array_type! {
     Date {
         array_type: DATE_ARRAY,
         array_oid: 1182,
@@ -95,10 +95,10 @@ array_types! {
     }
 }
 
-rust_column_types! {
-    ::time::Date => time::Date,
-    ::time::Time => time::Time,
-    ::time::PrimitiveDateTime => time::PrimitiveDateTime,
-    ::time::OffsetDateTime => time::OffsetDateTime,
-    ::time::UtcDateTime => time::UtcDateTime,
+impl_column_type! {
+    ::time::Date => params::time::Date,
+    ::time::Time => params::time::Time,
+    ::time::PrimitiveDateTime => params::time::PrimitiveDateTime,
+    ::time::OffsetDateTime => params::time::OffsetDateTime,
+    ::time::UtcDateTime => params::time::UtcDateTime,
 }
